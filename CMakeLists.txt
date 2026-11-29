@@ -960,6 +960,63 @@ if(BUILD_TESTS)
     add_test(NAME plex-jwt-refresh-regression COMMAND plex-jwt-refresh-regression-tests)
     set_tests_properties(plex-jwt-refresh-regression PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
 
+    # PLEX-JWT-EXP-CAST-UB-01: two-sided numeric-UB gate. RED compiles two
+    # sha256-pinned pre-fix blocks verbatim; GREEN differs only by guarded cast
+    # sites. Sanitized arms need explicit -fsanitize=float-cast-overflow:
+    # GCC 15.3's undefined bundle omits that handler. Linux/GCC only because the
+    # handler proof uses nm symbol counts. See src/tests/plex/README-plex-jwt-exp-cast.md.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(UNIX AND NOT APPLE)
+        set(PLEXJWTEXP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/plex")
+        set(PLEXJWTEXP_GEN "${CMAKE_CURRENT_BINARY_DIR}/plex-jwt-exp-cast")
+        file(MAKE_DIRECTORY "${PLEXJWTEXP_GEN}")
+        add_custom_command(
+            OUTPUT ${PLEXJWTEXP_GEN}/driver_red.cpp
+                   ${PLEXJWTEXP_GEN}/driver_green.cpp
+            COMMAND ${Python3_EXECUTABLE}
+                ${PLEXJWTEXP_DIR}/generate_plex_jwt_exp_cast.py
+                --pins ${PLEXJWTEXP_DIR}/plex-jwt-exp-cast-pins.txt
+                --template ${PLEXJWTEXP_DIR}/PlexJwtExpCastDriver.cpp.tmpl
+                --out-dir ${PLEXJWTEXP_GEN}
+            DEPENDS ${PLEXJWTEXP_DIR}/plex-jwt-exp-cast-pins.txt
+                    ${PLEXJWTEXP_DIR}/PlexJwtExpCastDriver.cpp.tmpl
+                    ${PLEXJWTEXP_DIR}/generate_plex_jwt_exp_cast.py
+            COMMENT "Generating verbatim RED / guarded GREEN JWT exp probes"
+            VERBATIM)
+        foreach(exp_arm red-plain red-san green-san)
+            if(exp_arm MATCHES "^red")
+                set(exp_src ${PLEXJWTEXP_GEN}/driver_red.cpp)
+            else()
+                set(exp_src ${PLEXJWTEXP_GEN}/driver_green.cpp)
+            endif()
+            add_executable(plex-jwt-exp-cast-probe-${exp_arm} ${exp_src})
+            set_target_properties(plex-jwt-exp-cast-probe-${exp_arm} PROPERTIES
+                CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+            target_link_libraries(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE Qt6::Core)
+            if(exp_arm STREQUAL "red-san" OR exp_arm STREQUAL "green-san")
+                target_compile_options(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE
+                    -O0 -g -fno-omit-frame-pointer
+                    -fsanitize=float-cast-overflow,signed-integer-overflow)
+                target_link_options(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE
+                    -fsanitize=float-cast-overflow,signed-integer-overflow)
+            else()
+                target_compile_options(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE -O0 -g)
+            endif()
+        endforeach()
+        add_test(NAME plex-jwt-exp-cast
+            COMMAND ${Python3_EXECUTABLE}
+                ${PLEXJWTEXP_DIR}/run_plex_jwt_exp_cast_case.py
+                --red-plain $<TARGET_FILE:plex-jwt-exp-cast-probe-red-plain>
+                --red-san $<TARGET_FILE:plex-jwt-exp-cast-probe-red-san>
+                --green-san $<TARGET_FILE:plex-jwt-exp-cast-probe-green-san>
+                --pins ${PLEXJWTEXP_DIR}/plex-jwt-exp-cast-pins.txt
+                --red-source ${PLEXJWTEXP_GEN}/driver_red.cpp
+                --evidence ${CMAKE_CURRENT_BINARY_DIR}/plex-jwt-exp-cast-evidence)
+        set_tests_properties(plex-jwt-exp-cast PROPERTIES
+            TIMEOUT 120 RUN_SERIAL TRUE
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
+
     # Consumer Control drain starvation regression: the shipped slot body is
     # lifted verbatim from src/input/InputManager.cpp at build time (see the
     # generator) so the test follows the product code instead of a paraphrase.
