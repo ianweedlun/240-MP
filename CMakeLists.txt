@@ -1981,4 +1981,13 @@ if(BUILD_TESTS)
 
 endif()
 
+# VC-DURATION-CAST-UB-01: two-sided gate for the guarded duration conversion.
+# Independent opt-in: the RED arms compile a byte-pinned defective body and the
+# GREEN arms compile the real product TU, so this stays off in normal builds.
+option(BUILD_VC_DURATION_CAST_GATE "Build the VC duration cast two-sided gate" OFF)
+if(BUILD_VC_DURATION_CAST_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/virtual_channels/tests/duration_cast_gate)
+endif()
+
 include(CPack)
