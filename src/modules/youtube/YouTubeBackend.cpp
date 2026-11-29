@@ -29,6 +29,7 @@
 #include <QXmlStreamReader>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 
 static const char *kSubscriptionsFileName = "youtube_subscriptions.txt";
@@ -1041,8 +1042,20 @@ void YouTubeBackend::ensureSponsorCacheLoaded()
                 m_sponsorCache.insert(vid, yt::segmentsFromRows(rowArray));
                 // Keep the ORIGINAL stamp (0 = pre-stamp legacy entry) through
                 // the prune; re-stamping happens only AFTER ordering, below.
-                m_sponsorFetchedAt.insert(vid, static_cast<qint64>(
-                    o.value(QStringLiteral("fetchedAt")).toDouble(0)));
+                // A corrupt/hostile file may carry a non-numeric, non-finite,
+                // negative or absurd fetchedAt. Casting that double unchecked
+                // is float-to-integer UB and a future-dated stamp poisons the
+                // success TTL forever, so accept only a finite positive value
+                // below 2^53 (exact milliseconds); everything else becomes 0
+                // and the existing <= 0 restamp below supplies a fresh window.
+                const QJsonValue fetchedAtValue = o.value(QStringLiteral("fetchedAt"));
+                double fetchedAtDouble = 0.0;
+                if (fetchedAtValue.isDouble()) {
+                    const double candidate = fetchedAtValue.toDouble(0);
+                    if (std::isfinite(candidate) && candidate > 0.0 && candidate <= 9e15)
+                        fetchedAtDouble = candidate;
+                }
+                m_sponsorFetchedAt.insert(vid, static_cast<qint64>(fetchedAtDouble));
                 // Rebuild the recency index in file order (writes are
                 // MRU-first); legacy files have no hit-recency signal.
                 ytlru::appendIfAbsent(m_sponsorLru, vid);

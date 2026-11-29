@@ -1990,4 +1990,13 @@ if(BUILD_VC_DURATION_CAST_GATE)
     add_subdirectory(src/modules/virtual_channels/tests/duration_cast_gate)
 endif()
 
+# YT-SPONSOR-STAMP-CAST-UB-01: two-sided gate for the guarded persisted
+# fetchedAt load. RED arms compile the pinned pre-fix blocks, GREEN compiles
+# the real YouTubeBackend TU; independent opt-in, off in normal builds.
+option(BUILD_YT_SPONSOR_STAMP_GATE "Build the sponsor fetchedAt two-sided gate" OFF)
+if(BUILD_YT_SPONSOR_STAMP_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/youtube/tests/stamp_cast_gate)
+endif()
+
 include(CPack)
