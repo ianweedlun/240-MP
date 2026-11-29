@@ -7,6 +7,7 @@ columns, controls, cancellation, sanitizer and anti-weakening locks.
 import argparse
 import hashlib
 import json
+import platform
 import os
 import pathlib
 import subprocess
@@ -59,7 +60,8 @@ class Gate:
                "--data-root", str(root), "--out", str(out)] + list(flags)
         env = dict(ENV)
         if sanitized:
-            env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=0"
+            env["ASAN_OPTIONS"] = ("detect_leaks=0:abort_on_error=0" if sys.platform == "darwin"
+                                   else "detect_leaks=1:abort_on_error=0")
             env["UBSAN_OPTIONS"] = "print_stacktrace=1"
         try:
             p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
