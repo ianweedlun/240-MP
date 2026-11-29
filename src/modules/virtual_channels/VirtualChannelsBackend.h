@@ -12,6 +12,7 @@
 #include <QVariantMap>
 
 #include "ChannelSchedule.h"
+#include "TopUpScanRunner.h"
 #include "LocalLibrary.h"
 #include "ChannelTuner.h"
 #include "DurationProbe.h"
@@ -518,6 +519,17 @@ private:
 
     void armNightlySweep();
     QTimer *m_sweepTimer = nullptr;
+
+    // The top-up walk runs on a dedicated worker; the owner only snapshots and
+    // commits. Every generation bump cancels an in-flight scan (latest-wins).
+    vchan::TopUpScanRunner *m_topUpRunner = nullptr;
+    quint64 m_sweepGeneration = 0;
+    QSet<int> m_sweepPreCached;
+    qint64 m_sweepNow   = 0;
+    qint64 m_sweepFloorMs = 0;
+    void bumpSweepGeneration();
+    void onSweepFinished(quint64 generation);
+
     QVector<int> m_topUpQueue;
     int  m_tunedChannel = -1;
 

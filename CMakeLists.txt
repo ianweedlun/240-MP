@@ -107,6 +107,7 @@ add_executable(240mp
     src/modules/retroarch/RetroArchBackend.cpp
     src/modules/retroarch/RecentGamesStore.cpp
     src/modules/virtual_channels/VirtualChannelsBackend.cpp
+    src/modules/virtual_channels/TopUpScanRunner.cpp
     src/modules/virtual_channels/ChannelSchedule.cpp
     src/modules/virtual_channels/ChannelTuner.cpp
     src/modules/virtual_channels/TrackChoice.cpp
@@ -925,6 +926,82 @@ if(BUILD_TESTS)
         TIMEOUT 300
         RUN_SERIAL TRUE
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    # VC-TOPUP-SCAN-STALL-01 two-sided CTest gate. One probe binary, two
+    # namespaces: RED is the sha256-pinned verbatim 7703a5e pair, GREEN is the
+    # real pair extracted from this tree at build time and linked against the
+    # real TopUpScanRunner seam. The extractor hard-fails on missing anchors or
+    # a changed RED hash; a configure without -DBUILD_TESTS=ON registers none
+    # of these tests.
+    set(VCTOPUP_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/vc_topup_gate")
+    set(VCTOPUP_GEN_FILES
+        "${VCTOPUP_GEN_DIR}/ChannelSchedule_enum_helpers.inc"
+        "${VCTOPUP_GEN_DIR}/ChannelSchedule_fromJson.inc"
+        "${VCTOPUP_GEN_DIR}/ChannelSchedule_load.inc"
+        "${VCTOPUP_GEN_DIR}/red_backend.inc"
+        "${VCTOPUP_GEN_DIR}/green_backend.inc"
+        "${VCTOPUP_GEN_DIR}/current_manifest.json")
+    add_custom_command(
+        OUTPUT ${VCTOPUP_GEN_FILES}
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/extract.py
+            --source-root ${CMAKE_CURRENT_SOURCE_DIR}
+            --out-dir ${VCTOPUP_GEN_DIR}
+        DEPENDS
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/extract.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/baseline/manifest.json
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/VirtualChannelsBackend.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/ChannelSchedule.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.h
+        COMMENT "Extracting VC-TOPUP RED baseline and GREEN working-tree bodies"
+        VERBATIM)
+
+    add_executable(vc-topup-gate-probe
+        src/tests/VcTopupGate.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
+        src/modules/virtual_channels/TopUpScanRunner.h
+        ${VCTOPUP_GEN_FILES})
+    set_target_properties(vc-topup-gate-probe PROPERTIES AUTOMOC ON)
+    target_include_directories(vc-topup-gate-probe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels
+        ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(vc-topup-gate-probe PRIVATE Qt6::Core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        # Timing exponent must not be distorted by a sanitized build config.
+        target_compile_options(vc-topup-gate-probe PRIVATE
+            -Wall -Wextra -fno-sanitize=address,undefined)
+    endif()
+
+    add_executable(vc-topup-gate-asan
+        src/tests/VcTopupGate.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
+        src/modules/virtual_channels/TopUpScanRunner.h
+        ${VCTOPUP_GEN_FILES})
+    set_target_properties(vc-topup-gate-asan PROPERTIES AUTOMOC ON)
+    target_include_directories(vc-topup-gate-asan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels
+        ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(vc-topup-gate-asan PRIVATE Qt6::Core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vc-topup-gate-asan PRIVATE
+            -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
+        target_link_options(vc-topup-gate-asan PRIVATE
+            -fsanitize=address,undefined)
+    endif()
+
+    foreach(vc_case negative controls cancellation anti-weakening sanitizers)
+        add_test(NAME vc-topup-${vc_case}
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/run_vc_topup_gate.py
+                --case ${vc_case}
+                --probe $<TARGET_FILE:vc-topup-gate-probe>
+                --asan-probe $<TARGET_FILE:vc-topup-gate-asan>
+                --work-dir ${CMAKE_CURRENT_BINARY_DIR}/vc-topup-run-${vc_case})
+        set_tests_properties(vc-topup-${vc_case} PROPERTIES
+            TIMEOUT 600
+            RUN_SERIAL TRUE
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    endforeach()
 
     # AMBIENT-GHOST-AUDIO-01 checked-in two-sided gate. Compiles the SHIPPED
     # AmbientModeBackend/MpvLocator/ConfigFile (no paraphrase) and loads the
@@ -1157,6 +1234,7 @@ if(BUILD_VCHAN_TESTS)
         src/modules/virtual_channels/TVDBNetworkResolver.cpp
         src/modules/virtual_channels/LocalLibrary.cpp
         src/modules/virtual_channels/VirtualChannelsBackend.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
         src/util/ConfigFile.cpp
         src/modules/virtual_channels/LibraryDb.cpp
         src/modules/virtual_channels/tests/LibraryDbTest.cpp)
