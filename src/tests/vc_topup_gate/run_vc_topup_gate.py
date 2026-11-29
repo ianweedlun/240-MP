@@ -86,9 +86,12 @@ class Gate:
         canary_green = self.measure("green", empty, 0, "canary_green")
         canary = max(canary_red.get("heartbeat_max_lateness_ms", 0),
                      canary_green.get("heartbeat_max_lateness_ms", 0))
+        canary_top = max(canary_red.get("top_up_ms", 0),
+                         canary_green.get("top_up_ms", 0))
         bad = max(40, canary + 40)
         good = max(20, canary + 20)
-        print("negative: canary=%d ms, BAD>=%d, FIXED<=%d" % (canary, bad, good), flush=True)
+        bad_top = max(40, canary_top + 40)
+        print("negative: canary=%d ms, BAD top_up>=%d, FIXED<=%d" % (canary_top, bad_top, good), flush=True)
 
         root = self.fixture("cold10000", 10000)
         n = 10000
@@ -103,7 +106,7 @@ class Gate:
             ("red invalidations == N", red.get("invalidations") == n),
             ("red regenerate == 1", red.get("regenerate_calls") == 1),
             ("red queue == N at promote", red.get("queue_size_at_promote") == n),
-            ("red heartbeat late", red.get("heartbeat_max_lateness_ms", 0) >= bad),
+            ("red blocks GUI thread", red.get("top_up_ms", 0) >= bad_top),
         ]:
             if not cond:
                 self.fail("BAD column: " + label)
@@ -124,7 +127,8 @@ class Gate:
                 self.fail("FIXED column: " + label)
 
         (self.work / "negative.json").write_text(json.dumps({
-            "canary_ms": canary, "bad_threshold_ms": bad, "fixed_threshold_ms": good,
+            "canary_ms": canary, "canary_top_ms": canary_top,
+                   "bad_top_up_ms": bad_top, "bad_threshold_ms": bad, "fixed_threshold_ms": good,
             "red": red, "green": green,
         }, indent=2))
 
