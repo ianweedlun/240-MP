@@ -1593,6 +1593,48 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME yt-hls-select COMMAND yt-hls-select-tests)
 
+    # YT-HLS-SHAPED-URI-SCHEME-01 two-sided gate (t_b2d37240). RED compiles a
+    # sha256-pinned verbatim pre-fix YtHlsSelect.h fixture; GREEN compiles the
+    # SHIPPED src/util/YtHlsSelect.h from the same driver and case table. Delete
+    # either guard path (AUDIO rendition or variant) and GREEN goes red. The
+    # include override exists only for two-sided control runs; the default is
+    # always the shipped product header. See
+    # src/tests/yt-hls-scheme-guard/README.md.
+    set(YTLS_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/yt-hls-scheme-guard)
+    set(YTLS_PRODUCT_INCLUDE "${CMAKE_SOURCE_DIR}/src/util"
+        CACHE PATH "YtHlsSelect.h include dir compiled into the GREEN arm (default: shipped header)")
+
+    add_executable(yt-hls-scheme-guard-red
+        ${YTLS_GUARD_DIR}/driver.cpp ${YTLS_GUARD_DIR}/cases.h)
+    set_target_properties(yt-hls-scheme-guard-red PROPERTIES AUTOMOC OFF)
+    target_include_directories(yt-hls-scheme-guard-red PRIVATE
+        ${YTLS_GUARD_DIR}/red ${YTLS_GUARD_DIR})
+    target_link_libraries(yt-hls-scheme-guard-red PRIVATE Qt6::Core)
+
+    add_executable(yt-hls-scheme-guard-green
+        ${YTLS_GUARD_DIR}/driver.cpp ${YTLS_GUARD_DIR}/cases.h)
+    set_target_properties(yt-hls-scheme-guard-green PROPERTIES AUTOMOC OFF)
+    target_include_directories(yt-hls-scheme-guard-green PRIVATE
+        ${YTLS_PRODUCT_INCLUDE} ${YTLS_GUARD_DIR})
+    target_link_libraries(yt-hls-scheme-guard-green PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(yt-hls-scheme-guard-red PRIVATE -Wall -Wextra)
+        target_compile_options(yt-hls-scheme-guard-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME yt-hls-scheme-guard
+        COMMAND ${Python3_EXECUTABLE}
+            ${YTLS_GUARD_DIR}/run_yt_hls_scheme_guard.py
+            --red-driver $<TARGET_FILE:yt-hls-scheme-guard-red>
+            --green-driver $<TARGET_FILE:yt-hls-scheme-guard-green>
+            --fixture ${YTLS_GUARD_DIR}/red/YtHlsSelect.h
+            --expected-fixture-sha256 cc23314dbb73b1d65f8b40265d3e75bb362a6b95417a87a70fd4d2b54e2d1178
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/yt-hls-scheme-guard-evidence)
+    set_tests_properties(yt-hls-scheme-guard PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Subscription-union dedup (#128): videoId repeat + live double-post
     # collapse, with the far-apart same-title and missing-metadata safety arms.
     add_executable(yt-feed-dedup-tests
