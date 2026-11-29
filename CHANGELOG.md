@@ -4,6 +4,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Fixed — Virtual channels: bounded top-up scan off the GUI thread (VC-TOPUP-SCAN-STALL-01)
+- Cold channel top-up used to open every schedule and stat every file synchronously on the GUI thread; at 20,000 channels that blocked for ~351 ms. The scan now runs on a worker seam with bounded, cancellable work.
+- Gates: two-sided RED/GREEN gate (pinned `7703a5e` RED body vs shipped GREEN body) with negative, controls, cancellation, anti-weakening and sanitizer arms.
+
+### Fixed — YouTube: atomic checked shaped live-HLS playlist write (YT-HLS-SHAPED-WRITE-CLOBBER-01)
+- An unchecked partially written shaped `.m3u8` could be handed to mpv as a valid playlist. The write now goes through a checked atomic path.
+- Gates: two-sided `yt-hls-shaped-write` regression with a pre-fix RED write block plus the real mpv-launch gate.
+
+### Fixed — Local state files: bounded read and quarantine on oversized/corrupt state (JSONSTATE-READ-QUARANTINE-AMPLIFY-01)
+- `JsonStateFile` read the entire local state file into memory before parsing, so a corrupt/oversized file amplified both RSS and quarantine copies. Reads are now bounded and quarantine is guarded.
+- Gates: two-sided `jsonstate-read-quarantine` gate at 1/8/16/64 MiB with six behavior controls on both arms and an ASan spot-check.
+
 ### Fixed — Local files: corrupt resume history no longer silently clobbered (LOCAL-FILES-HISTORY-CLOBBER-01)
 - Root cause: `LocalFilesBackend::loadHistory()` ignored `QJsonParseError`, so truncated/corrupt `local_files_history.json` loaded as an empty map; the next routine `savePosition()`/`clearPosition()` truncated the live file down to one entry, permanently destroying every stored resume offset with no warning.
 - Fix: every load outcome is cached, parse failures quarantine the raw bytes to `local_files_history.json.corrupt` and refuse all subsequent writes; empty and wrong-type JSON stay benign/normalizable. Valid writes use `QSaveFile` with checked write/flush/file-fsync/commit/dir-fsync, so an interrupted write leaves the original byte-identical.
