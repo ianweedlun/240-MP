@@ -878,6 +878,54 @@ if(BUILD_TESTS)
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     endforeach()
 
+    # JSONSTATE-READ-QUARANTINE-AMPLIFY-01 checked-in two-sided gate. The GREEN
+    # arm compiles the SHIPPED src/util/JsonStateFile.h; the RED arm compiles
+    # the three pre-fix functions verbatim from pin 7703a5e (sha-pinned
+    # red_extract.inc). The orchestrator requires RED to fail and GREEN to pass
+    # at 1/8/16/64 MiB plus six behavior controls on both arms, so this gate
+    # goes red if the bounded read/quarantine/recovery ever regresses. Fixtures
+    # are generated at runtime — no full-size file is checked in. Timing gate
+    # => RUN_SERIAL. See src/tests/README-jsonstate-read-quarantine.md.
+    add_executable(jsonstate-read-quarantine-probe
+        src/tests/jsonstate_read_quarantine/jsonstate_gate.cpp)
+    set_target_properties(jsonstate-read-quarantine-probe PROPERTIES AUTOMOC OFF)
+    target_include_directories(jsonstate-read-quarantine-probe PRIVATE
+        src
+        src/tests/jsonstate_read_quarantine)
+    target_link_libraries(jsonstate-read-quarantine-probe PRIVATE Qt6::Core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(jsonstate-read-quarantine-probe PRIVATE -Wall -Wextra)
+    endif()
+
+    # Separate sanitized binary for the RED-arm correctness spot-check. RSS is
+    # measured on the plain binary: ASan quarantine distorts peak RSS.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+        add_executable(jsonstate-read-quarantine-asan-probe
+            src/tests/jsonstate_read_quarantine/jsonstate_gate.cpp)
+        set_target_properties(jsonstate-read-quarantine-asan-probe PROPERTIES AUTOMOC OFF)
+        target_include_directories(jsonstate-read-quarantine-asan-probe PRIVATE
+            src
+            src/tests/jsonstate_read_quarantine)
+        target_link_libraries(jsonstate-read-quarantine-asan-probe PRIVATE Qt6::Core)
+        target_compile_options(jsonstate-read-quarantine-asan-probe PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(jsonstate-read-quarantine-asan-probe PRIVATE
+            -fsanitize=address,undefined)
+        set(JSONSTATE_GATE_ASAN $<TARGET_FILE:jsonstate-read-quarantine-asan-probe>)
+    else()
+        set(JSONSTATE_GATE_ASAN "-")
+    endif()
+
+    add_test(NAME jsonstate-read-quarantine
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/jsonstate_read_quarantine/driver.py
+            $<TARGET_FILE:jsonstate-read-quarantine-probe>
+            ${JSONSTATE_GATE_ASAN})
+    set_tests_properties(jsonstate-read-quarantine PROPERTIES
+        TIMEOUT 300
+        RUN_SERIAL TRUE
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # AMBIENT-GHOST-AUDIO-01 checked-in two-sided gate. Compiles the SHIPPED
     # AmbientModeBackend/MpvLocator/ConfigFile (no paraphrase) and loads the
     # actual ambient Player.qml offscreen with a compiled fake mpv on PATH.
