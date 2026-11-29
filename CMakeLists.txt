@@ -1999,4 +1999,14 @@ if(BUILD_YT_SPONSOR_STAMP_GATE)
     add_subdirectory(src/modules/youtube/tests/stamp_cast_gate)
 endif()
 
+# YT-AUTH-EXPIRES-CAST-UB-01: two-sided gate for the persisted OAuth expires
+# double->qint64 cast. Self-contained (sha256-pinned verbatim fragments + the
+# guarded load), so it runs deterministically before or after the product fix.
+# Independent opt-in, off in normal builds.
+option(BUILD_YT_AUTH_EXPIRES_CAST_GATE "Build the YouTube auth expires cast two-sided gate" OFF)
+if(BUILD_YT_AUTH_EXPIRES_CAST_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/youtube/tests/auth_cast_gate)
+endif()
+
 include(CPack)
