@@ -1509,6 +1509,51 @@ if(BUILD_TESTS)
         media-auth-clobber-controls
         PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
 
+    # YT-HLS-SHAPED-WRITE-CLOBBER-01: checked-in two-sided regression for the
+    # unchecked shaped-master write. The legacy entry compiles the sha256-pinned
+    # pre-fix block and asserts it still clobbers under RLIMIT_FSIZE=16 (negative
+    # control). The fixed entry drives the REAL YouTubeBackend through a loopback
+    # HLS origin and asserts no path/cache/usable file plus live-hls-fail and
+    # LIVE_WAITING on every failure; controls pass on both arms. No WILL_FAIL.
+    # YT_HLS_SOURCE_ROOT lets the gate be replayed against a pinned pre-fix
+    # snapshot (git archive of 7703a5e) without editing the worktree's product
+    # source. Default is this checkout, so normal ctest exercises live code.
+    set(YT_HLS_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
+        "Source root whose YouTubeBackend.cpp/YtInnertubeResolver.cpp are compiled into the HLS write regression")
+    add_executable(yt-hls-shaped-write-regression-tests
+        src/tests/yt-hls-shaped-write/YtHlsShapedWriteRegressionTest.cpp
+        "${YT_HLS_SOURCE_ROOT}/src/modules/youtube/YouTubeBackend.cpp"
+        "${YT_HLS_SOURCE_ROOT}/src/modules/youtube/YtInnertubeResolver.cpp")
+    set_target_properties(yt-hls-shaped-write-regression-tests PROPERTIES
+        AUTOMOC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(yt-hls-shaped-write-regression-tests PRIVATE
+        "${YT_HLS_SOURCE_ROOT}/src" src src/tests/yt-hls-shaped-write)
+    target_link_libraries(yt-hls-shaped-write-regression-tests PRIVATE
+        Qt6::Core Qt6::Network Qt6::Test innertube-qt)
+    if(NOT MSVC)
+        target_compile_options(yt-hls-shaped-write-regression-tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME yt-hls-shaped-write-legacy
+        COMMAND yt-hls-shaped-write-regression-tests
+            legacyShortWriteClobbersByDesign
+            legacyOpenFailDirectoryFailsClean
+            legacyValidationGuardsRejectEarly)
+    add_test(NAME yt-hls-shaped-write-fixed
+        COMMAND yt-hls-shaped-write-regression-tests
+            fixedShortWriteFailsClean
+            fixedOpenFailFailsClean
+            fixedHealthyServesCommittedPlaylist
+            fixedStaleReplacedServesFreshPlaylist
+            fixedValidationGuardsFailClean)
+    add_test(NAME yt-hls-shaped-write-controls
+        COMMAND yt-hls-shaped-write-regression-tests
+            controlsHealthyAndStalePassOnBothArms)
+    set_tests_properties(
+        yt-hls-shaped-write-legacy
+        yt-hls-shaped-write-fixed
+        yt-hls-shaped-write-controls
+        PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+
     # NFC-PN532-ZEROLEN-FRAME-OOB-01: checked-in two-sided regression for a
     # zero-length information frame (00 FF 00 00 00 00). readFrame() is in an
     # anonymous namespace, so the test TU compiles the real product source
