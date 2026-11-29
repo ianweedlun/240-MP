@@ -11,6 +11,7 @@
 
 // Backend for the YouTube module
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -1646,13 +1647,33 @@ void YouTubeBackend::launchHlsResolve(const QString &videoId, const QString &res
                 QString::fromUtf8(body), QUrl(hlsUrl),
                 ytstream::maxHeightForResolution(resolution));
             if (!shaped.isEmpty()) {
+                // QSaveFile writes to a private temp in the same directory and
+                // commit() atomically renames it over the target, so a short or
+                // failed write never replaces a good playlist. The PID in the
+                // name gives each process its own target — concurrent app
+                // instances cannot truncate each other's shaped master.
                 const QString path = QDir::tempPath() + QStringLiteral("/240mp-yt-hls-")
-                                     + videoId + QStringLiteral(".m3u8");
-                QFile f(path);
-                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                    f.write(shaped.toUtf8());
-                    f.close();
+                                     + videoId + QStringLiteral("-")
+                                     + QString::number(QCoreApplication::applicationPid())
+                                     + QStringLiteral(".m3u8");
+                QSaveFile f(path);
+                bool committed = false;
+                if (f.open(QIODevice::WriteOnly)) {
+                    const QByteArray bytes = shaped.toUtf8();
+                    const qint64 written = f.write(bytes);
+                    // QFile buffers: an RLIMIT_FSIZE short write can report a
+                    // full count here and only fail at commit()'s flush.
+                    committed = (written == bytes.size())
+                             && (f.error() == QFileDevice::NoError)
+                             && f.commit();
+                }
+                if (committed) {
                     playlistPath = path;
+                } else {
+                    // QSaveFile has already discarded its temp; drop any stale
+                    // target too so no partial/old playlist can be served.
+                    f.cancelWriting();
+                    QFile::remove(path);
                 }
             }
         }
