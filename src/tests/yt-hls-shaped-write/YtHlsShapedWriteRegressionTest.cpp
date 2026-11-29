@@ -392,13 +392,19 @@ ProductResult runProduct(const QString &caseName, const QByteArray &master)
     result.hlsManifestUrl = hlsUrl.toString();
     result.postLive = false;
 
-    emit resolver->finished(result);
-
+    // The fault MUST be armed before the async trigger: on a fast CI runner
+    // the network reply + shaped write can complete entirely in the gap
+    // between emit() and a later installShortWrite(), turning the RED control
+    // into a false GREEN (urlReady=1). No file I/O of consequence happens
+    // between here and restore() except the checked shaped write itself.
     FaultGuard fault;
     if (caseName == QLatin1String("short-write-rlimit")) {
         if (!fault.installShortWrite(16))
             return r;
     }
+
+    emit resolver->finished(result);
+
     QElapsedTimer timer;
     timer.start();
     while (timer.elapsed() < 5000 && urlReady.count() + failed.count() == 0)
