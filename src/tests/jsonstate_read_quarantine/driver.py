@@ -151,12 +151,16 @@ for arm in ("red", "green"):
 
 # ---- 4. sanitizer spot-check (correctness only; RSS uses the plain binary) ----
 asan_symbol = ""
+asan_active = False
 asan_rows = []
 if ASAN_HARNESS is not None and ASAN_HARNESS.exists():
-    nm_flags = ["-g"] if sys.platform == "darwin" else ["-D"]
-    nm = subprocess.run(["nm"] + nm_flags + [str(ASAN_HARNESS)], capture_output=True, text=True)
-    asan_symbol = next((ln for ln in nm.stdout.splitlines() if "__asan" in ln), "")
-    if asan_symbol:
+    # Flagless nm works on both ELF and Mach-O (nm -D is Linux-only).
+    # A lowercase "asan" match covers _asan, __asan and ___asan spellings.
+    nm = subprocess.run(["nm", str(ASAN_HARNESS)], capture_output=True, text=True)
+    asan_symbol = next((ln for ln in nm.stdout.splitlines()
+                        if "asan" in ln.lower()), "")
+    asan_active = bool(asan_symbol)
+    if asan_active:
         for name in ("valid", "corrupt", "repeat"):
             r = run(ASAN_HARNESS, "red", "control:" + name, FIX / f"asan-{name}.json",
                     sanitize=True)
@@ -176,7 +180,7 @@ def sanitizer_clean(row):
             and "LeakSanitizer" not in row["stderr"])
 
 
-asan_clean = bool(asan_symbol) and bool(asan_rows) and all(sanitizer_clean(r) for r in asan_rows)
+asan_clean = asan_active and bool(asan_rows) and all(sanitizer_clean(r) for r in asan_rows)
 
 
 # ---- 5. expected shape -> verdict ----
@@ -209,6 +213,7 @@ result = {
         "green_oversize_all_pass": green_pass,
         "controls_both_arms": controls_both_arms,
         "asan_symbol_present": bool(asan_symbol),
+        "asan_runtime_active": asan_active,
         "asan_clean": asan_clean,
         "provenance_ok": provenance_ok,
     },
@@ -239,7 +244,7 @@ for r in control_rows:
     detail = " ".join(f"{k}={v}" for k, v in r.items()
                       if k not in ("arm", "case", "result", "returncode", "stdout", "stderr"))
     lines_out.append(f"| {r['case']} | {r['arm']} | {r['result']} | {detail} |")
-lines_out += ["", f"ASan symbol: {bool(asan_symbol)}; ASan clean: {asan_clean}",
+lines_out += ["", f"ASan runtime active: {asan_active}; ASan clean: {asan_clean}",
               "", f"Evidence: {EVROOT}"]
 (EVROOT / "gate-table.md").write_text("\n".join(lines_out) + "\n")
 print("\n".join(lines_out))
