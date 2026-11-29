@@ -2009,4 +2009,13 @@ if(BUILD_YT_AUTH_EXPIRES_CAST_GATE)
     add_subdirectory(src/modules/youtube/tests/auth_cast_gate)
 endif()
 
+# YT-AUTH-EXPIRES-CAST-UB-01: real-product companion gate for the guarded
+# persisted `expires` load. RED compiles the pinned pre-fix cast + consumer,
+# GREEN the real YouTubeBackend TU; independent opt-in, off in normal builds.
+option(BUILD_YT_AUTH_EXPIRES_PRODUCT_GATE "Build the YouTube auth expires real-product two-sided gate" OFF)
+if(BUILD_YT_AUTH_EXPIRES_PRODUCT_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/youtube/tests/auth_expires_cast_gate)
+endif()
+
 include(CPack)
