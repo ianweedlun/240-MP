@@ -366,6 +366,19 @@ if(BUILD_TESTS)
     enable_testing()
     add_test(NAME retroarch-backend COMMAND retroarch-tests)
 
+    # LOCAL-FILES-HISTORY-CLOBBER-01: corrupt resume history must be
+    # quarantined and write-protected, valid writes must be atomic. QtCore only.
+    add_executable(local-files-history-tests
+        src/modules/local_files/tests/LocalFilesHistoryTest.cpp
+        src/modules/local_files/LocalFilesBackend.cpp
+        src/util/ConfigFile.cpp)
+    set_target_properties(local-files-history-tests PROPERTIES AUTOMOC ON)
+    target_link_libraries(local-files-history-tests PRIVATE Qt6::Core Qt6::Test)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(local-files-history-tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME local-files-history COMMAND local-files-history-tests)
+
     # RETRO-THUMB-CACHE: pure mtime+size manifest cache (hit/invalidate/bounds/
     # tie-break/timing gates). QtCore only — no backend, no QML, no display.
     add_executable(thumbnail-manifest-cache-tests

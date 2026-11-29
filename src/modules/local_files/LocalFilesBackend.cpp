@@ -1,11 +1,20 @@
 #include "LocalFilesBackend.h"
 #include "../../util/ConfigFile.h"
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QVariantMap>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
+#include <QSaveFile>
+#include <QSet>
+#include <QVariantMap>
+
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
 
 // supported image types
 static const QStringList kImageExts = {
@@ -60,22 +69,141 @@ bool LocalFilesBackend::playlistContainsImages(const QString &path) const {
     return false;
 }
 
+namespace {
+
+// A corrupt history file is evidence, not something to overwrite on the next
+// save. Keep a copy beside the live file (best effort) so the bytes survive a
+// later confirmed reset. Never replace an existing quarantine.
+void quarantineCorrupt(const QString &path, const QByteArray &raw) {
+    const QString qpath = path + QStringLiteral(".corrupt");
+    if (QFileInfo::exists(qpath) || raw.isEmpty())
+        return;
+    QSaveFile q(qpath);
+    if (!q.open(QIODevice::WriteOnly) || q.write(raw) != raw.size() || !q.commit()) {
+        q.cancelWriting();
+        qWarning("[LocalFiles] could not quarantine corrupt history at %s: %s",
+                 qPrintable(qpath), qPrintable(q.errorString()));
+        return;
+    }
+    qWarning("[LocalFiles] corrupt history quarantined at %s", qPrintable(qpath));
+}
+
+// QSaveFile keeps the temp in the target's own directory (same filesystem).
+// Every return is checked; the live file is byte-identical on every pre-commit
+// failure. File fsync before commit + directory fsync after commit make the
+// rename durable on the Pi's SD card. A post-commit dir-fsync failure still
+// leaves the NEW complete document — never a wipe.
+bool atomicWriteHistory(const QString &path, const QByteArray &bytes) {
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        qWarning("[LocalFiles] history write open failed for %s: %s",
+                 qPrintable(path), qPrintable(f.errorString()));
+        return false;
+    }
+    if (f.write(bytes) != bytes.size()) {
+        qWarning("[LocalFiles] history short write for %s: %s",
+                 qPrintable(path), qPrintable(f.errorString()));
+        f.cancelWriting();
+        return false;
+    }
+    if (!f.flush()) {
+        qWarning("[LocalFiles] history flush failed for %s: %s",
+                 qPrintable(path), qPrintable(f.errorString()));
+        f.cancelWriting();
+        return false;
+    }
+    const int fd = static_cast<int>(f.handle());
+    if (fd < 0 || ::fsync(fd) != 0) {
+        qWarning("[LocalFiles] history file fsync failed for %s: %s",
+                 qPrintable(path), strerror(errno));
+        f.cancelWriting();
+        return false;
+    }
+    if (!f.commit()) {
+        qWarning("[LocalFiles] history commit failed for %s: %s",
+                 qPrintable(path), qPrintable(f.errorString()));
+        return false;
+    }
+    const QString dirPath = QFileInfo(path).absolutePath();
+    int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+    const int dfd = ::open(QFile::encodeName(dirPath).constData(), flags);
+    const bool dirFailed = dfd < 0 || ::fsync(dfd) != 0;
+    if (dirFailed)
+        qWarning("[LocalFiles] history dir fsync failed for %s: %s (live file is the new complete document)",
+                 qPrintable(dirPath), strerror(errno));
+    if (dfd >= 0)
+        ::close(dfd);
+    return true;   // rename already committed; dir-fsync failure is durability-only
+}
+
+} // namespace
+
 QString LocalFilesBackend::historyFilePath() const {
     return m_dataRoot + "/local_files_history.json";
 }
 
 QVariantMap LocalFilesBackend::loadHistory() const {
-    QFile file(historyFilePath());
-    if (!file.open(QIODevice::ReadOnly))
+    const QString path = historyFilePath();
+    QFile file(path);
+    if (!file.exists()) {
+        m_lastLoadStatus = HistoryLoadStatus::Missing;
         return {};
-    return QJsonDocument::fromJson(file.readAll()).object().toVariantMap();
+    }
+    if (!file.open(QIODevice::ReadOnly)) {
+        qWarning("[LocalFiles] cannot read history %s: %s — writes refused",
+                 qPrintable(path), qPrintable(file.errorString()));
+        m_lastLoadStatus = HistoryLoadStatus::Corrupt;
+        return {};
+    }
+    const QByteArray raw = file.readAll();
+    const bool readError = file.error() != QFile::NoError;
+    file.close();
+    if (readError) {
+        qWarning("[LocalFiles] read error on history %s — writes refused", qPrintable(path));
+        m_lastLoadStatus = HistoryLoadStatus::Corrupt;
+        return {};
+    }
+    // Empty and wrong-type JSON stay benign/normalizable: they carry no data
+    // to lose, so the next legitimate save is allowed to write a valid map.
+    if (raw.trimmed().isEmpty()) {
+        m_lastLoadStatus = HistoryLoadStatus::Ok;
+        return {};
+    }
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &parseError);
+    if (parseError.error != QJsonParseError::NoError) {
+        qWarning("[LocalFiles] corrupt history at %s (%s) — writes refused",
+                 qPrintable(path), qPrintable(parseError.errorString()));
+        quarantineCorrupt(path, raw);
+        m_lastLoadStatus = HistoryLoadStatus::Corrupt;
+        return {};
+    }
+    if (!doc.isObject()) {
+        // Array/string/number at the root is wrong-type but parseable: no
+        // entries to lose, so allow normalization on the next legitimate save.
+        m_lastLoadStatus = HistoryLoadStatus::Ok;
+        return {};
+    }
+    m_lastLoadStatus = HistoryLoadStatus::Ok;
+    return doc.object().toVariantMap();
 }
 
 void LocalFilesBackend::saveHistory(const QVariantMap &history) {
-    QFile file(historyFilePath());
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+    // Every production caller loads before saving; defend callers that don't.
+    if (m_lastLoadStatus == HistoryLoadStatus::Unknown)
+        loadHistory();
+    if (m_lastLoadStatus == HistoryLoadStatus::Corrupt) {
+        qWarning("[LocalFiles] refusing to save corrupt history at %s (original preserved)",
+                 qPrintable(historyFilePath()));
         return;
-    file.write(QJsonDocument(QJsonObject::fromVariantMap(history)).toJson(QJsonDocument::Compact));
+    }
+    const QByteArray bytes = QJsonDocument(QJsonObject::fromVariantMap(history))
+                                 .toJson(QJsonDocument::Compact);
+    if (atomicWriteHistory(historyFilePath(), bytes))
+        m_lastLoadStatus = HistoryLoadStatus::Ok;
 }
 
 QVariantMap LocalFilesBackend::getSavedPosition(const QString &filePath) {

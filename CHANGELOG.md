@@ -4,6 +4,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Fixed — Local files: corrupt resume history no longer silently clobbered (LOCAL-FILES-HISTORY-CLOBBER-01)
+- Root cause: `LocalFilesBackend::loadHistory()` ignored `QJsonParseError`, so truncated/corrupt `local_files_history.json` loaded as an empty map; the next routine `savePosition()`/`clearPosition()` truncated the live file down to one entry, permanently destroying every stored resume offset with no warning.
+- Fix: every load outcome is cached, parse failures quarantine the raw bytes to `local_files_history.json.corrupt` and refuse all subsequent writes; empty and wrong-type JSON stay benign/normalizable. Valid writes use `QSaveFile` with checked write/flush/file-fsync/commit/dir-fsync, so an interrupted write leaves the original byte-identical.
+- Gates: product-integrated `local-files-history` Qt Test suite 8/8 GREEN; pre-fix source RED on both corruption cases with all six controls passing; full ctest 116/116; ASan+UBSan 8/8 clean with verified sanitizer linkage.
+
 ### Fixed — Plex: JWT refresh no longer latches on a trickling plex.tv reply (PLEX-JWT-REFRESH-LATCH-01)
 - Root cause: `PlexBackend::refreshJwt()` cleared its `m_refreshInFlight` guard only inside the two `finished` lambdas. The transport's 5 s `setTransferTimeout()` is inactivity-based — a peer trickling one byte every few seconds kept resetting it — so the guard stayed set forever. Subsequent `refreshJwt()` calls returned `false` immediately, `handle498()` retries were dropped (30+ call sites), and a stalled startup refresh never invoked its callback, stranding `load_libraries_impl()`.
 - Fix: an auth-scoped 15 s hard watchdog (3x the inactivity deadline) bounds the full two-hop nonce/token exchange. A generation counter plus a `QPointer` to the active reply guarantee exactly-once finalization: the watchdog aborts the in-flight auth reply, clears the guard **before** invoking the stored callback, and late `finished` lambdas from the same generation are ignored. Concurrent 498s stay single-flight with a diagnostic log instead of queueing. The test-only setter clamps to [300, 60000] ms and cannot disable the watchdog; production always uses 15000 ms.
