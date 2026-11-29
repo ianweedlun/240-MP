@@ -13,10 +13,11 @@ temp dir (the path is printed on stdout).
 import datetime
 import hashlib
 import json
+import platform
 import os
+import sys
 import pathlib
 import subprocess
-import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -61,7 +62,8 @@ def run(harness: pathlib.Path, arm: str, mode: str, path: pathlib.Path, size=Non
     env = {"QT_QPA_PLATFORM": "offscreen", "PATH": "/usr/bin:/bin",
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
     if sanitize:
-        env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
+        env["ASAN_OPTIONS"] = ("detect_leaks=0:halt_on_error=1" if sys.platform == "darwin"
+                               else "detect_leaks=1:halt_on_error=1")
         env["UBSAN_OPTIONS"] = "print_stacktrace=1"
     p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
     verdicts = [ln for ln in p.stdout.splitlines() if ln.startswith("VERDICT ")]
@@ -151,7 +153,8 @@ for arm in ("red", "green"):
 asan_symbol = ""
 asan_rows = []
 if ASAN_HARNESS is not None and ASAN_HARNESS.exists():
-    nm = subprocess.run(["nm", "-D", str(ASAN_HARNESS)], capture_output=True, text=True)
+    nm_flags = ["-g"] if sys.platform == "darwin" else ["-D"]
+    nm = subprocess.run(["nm"] + nm_flags + [str(ASAN_HARNESS)], capture_output=True, text=True)
     asan_symbol = next((ln for ln in nm.stdout.splitlines() if "__asan" in ln), "")
     if asan_symbol:
         for name in ("valid", "corrupt", "repeat"):

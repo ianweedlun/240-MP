@@ -231,7 +231,7 @@ static bool hasArg(int argc, char **argv, const char *flag) {
 
 template <class Backend>
 static int drive(const QString &root, int n, int tuned, bool warm,
-                 bool touchOne, bool cancelMidScan, const QString &out) {
+                 bool touchOne, bool cancelMidScan, bool expectFinish, const QString &out) {
     Backend b(root);
     b.m_tunedChannel = tuned;
     if (warm) for (int i = 1; i <= n; ++i) b.warmCache(i);
@@ -259,9 +259,27 @@ static int drive(const QString &root, int n, int tuned, bool warm,
     if (cancelMidScan) b.tune(tuned > 0 ? tuned : 1);   // generation bump mid-scan
 
     // Real event loop: a free-running QTimer is not serviced by processEvents().
+    // Wait for the worker's finish signal rather than a fixed wall-clock sleep:
+    // on slower CI filesystems 10k schedules exceed 650 ms, which used to be
+    // read as "GREEN never scheduled work" (a false failure, not a defect).
     QEventLoop loop;
-    QTimer::singleShot(650, &loop, &QEventLoop::quit);
-    loop.exec();
+    if (expectFinish) {
+        QTimer poll;
+        QObject::connect(&poll, &QTimer::timeout, [&] {
+            if (gate::g_c.finishes.load() > 0)
+                loop.quit();
+        });
+        poll.setInterval(10);
+        poll.start();
+        QTimer::singleShot(15000, &loop, &QEventLoop::quit);
+        loop.exec();
+        poll.stop();
+    } else {
+        // RED never submits to the runner; no finish is coming. Keep the
+        // original short settle so the negative arm stays fast.
+        QTimer::singleShot(650, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     const Snapshot finalSnap = snapshot();
 
@@ -316,9 +334,9 @@ int main(int argc, char **argv) {
     gate::resetCounters();
 
     if (arm == QStringLiteral("red"))
-        return drive<gate::red::VirtualChannelsBackend>(root, n, tuned, warm, touchOne, cancelMidScan, out);
+        return drive<gate::red::VirtualChannelsBackend>(root, n, tuned, warm, touchOne, cancelMidScan, false, out);
     if (arm == QStringLiteral("green"))
-        return drive<gate::green::VirtualChannelsBackend>(root, n, tuned, warm, touchOne, cancelMidScan, out);
+        return drive<gate::green::VirtualChannelsBackend>(root, n, tuned, warm, touchOne, cancelMidScan, true, out);
     std::fprintf(stderr, "unknown arm: %s\n", qPrintable(arm));
     return 2;
 }
