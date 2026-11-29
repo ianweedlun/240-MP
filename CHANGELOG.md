@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Gates: two-sided RED/GREEN gate (pinned `7703a5e` RED body vs shipped GREEN body) with negative, controls, cancellation, anti-weakening and sanitizer arms.
 
 ### Fixed — YouTube: atomic checked shaped live-HLS playlist write (YT-HLS-SHAPED-WRITE-CLOBBER-01)
-- An unchecked partially written shaped `.m3u8` could be handed to mpv as a valid playlist. The write now goes through a checked atomic path.
+- An unchecked partially written shaped `.m3u8` could be handed to mpv as a valid playlist. The write now goes through a checked atomic path, with an on-disk read-back before the path is published (Qt 6.4/6.7 can report a successful `QSaveFile::commit()` after a short write).
 - Gates: two-sided `yt-hls-shaped-write` regression with a pre-fix RED write block plus the real mpv-launch gate.
 
 ### Fixed — Local state files: bounded read and quarantine on oversized/corrupt state (JSONSTATE-READ-QUARANTINE-AMPLIFY-01)
