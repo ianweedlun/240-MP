@@ -32,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 using namespace vchan;
 
@@ -242,6 +243,10 @@ VirtualChannelsBackend::VirtualChannelsBackend(const QString &appRoot,
         onPresenceReady(QString(), {}, {});
     });
 
+    m_topUpRunner = new vchan::TopUpScanRunner(this);
+    connect(m_topUpRunner, &vchan::TopUpScanRunner::sweepFinished,
+            this, &VirtualChannelsBackend::onSweepFinished);
+
     repairSpecialNumbers();
     QTimer::singleShot(kStartupSweepDelayMs, this, [this] { top_up_schedules(); });
     armNightlySweep();
@@ -326,33 +331,36 @@ QString VirtualChannelsBackend::scheduleFilePath(int channelNumber) const {
 // ---------------------------------------------------------------------------
 
 const ChannelSchedule &VirtualChannelsBackend::scheduleFor(int channelNumber) {
-    const QString  path = scheduleFilePath(channelNumber);
-    const QFileInfo fi(path);
-    const qint64 mtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : 0;
+    const QString path = scheduleFilePath(channelNumber);
+    const auto it = m_cache.constFind(channelNumber);
+    // Sentinel: a row with no entry must load even when the file is absent
+    // (mtime 0), exactly as the shipped find()==end() path did.
+    CacheView view;
+    view.mtimeMs = (it == m_cache.constEnd())
+                       ? std::numeric_limits<qint64>::min()
+                       : it->mtimeMs;
+    if (it != m_cache.constEnd()) {
+        view.horizonEnd = it->schedule.horizonEnd();
+        view.valid      = it->schedule.isValid();
+    }
 
-    auto it = m_cache.find(channelNumber);
-    if (it != m_cache.end() && it->mtimeMs == mtime)
-        return it->schedule;
+    const RowResult row = vchan::probeSchedule(path, view, nullptr, channelNumber);
+    emitScheduleWarning(channelNumber, row);
+    if (!row.loaded) return it->schedule;   // stat matched; keep the warm entry
 
     CachedSchedule entry;
-    entry.mtimeMs = mtime;
-    int dropped = 0;
-    entry.schedule = ChannelSchedule::load(path, &entry.error, &dropped);
-
-    if (!entry.schedule.isValid())
-        qWarning("[VirtualChannels] channel %d: %s", channelNumber, qPrintable(entry.error));
-    else if (dropped > 0)
-        qWarning("[VirtualChannels] channel %d: %d unusable slot(s) dropped", channelNumber, dropped);
-
-    it = m_cache.insert(channelNumber, entry);
-    return it->schedule;
+    entry.mtimeMs  = row.mtimeMs;
+    entry.error    = row.warning;
+    entry.schedule = row.schedule;
+    return m_cache.insert(channelNumber, entry)->schedule;
 }
 
 QVariantMap VirtualChannelsBackend::channelObject(int channelNumber) const {
-    QFile f(channelsFilePath());
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
-    for (const QJsonValue &v : root.value(QLatin1String("channels")).toArray()) {
+    // regenerate() calls this in the commit turn; keep the parse bounded so
+    // the fix does not reintroduce an unbounded GUI-thread whole-file read.
+    const QJsonArray channels =
+        vchan::readChannelsJson(channelsFilePath(), vchan::kDefaultMaxChannelsJsonBytes);
+    for (const QJsonValue &v : channels) {
         if (!v.isObject()) continue;
         const QJsonObject o = v.toObject();
         if (o.value(QLatin1String("number")).toInt(-1) == channelNumber)
@@ -1012,6 +1020,7 @@ void VirtualChannelsBackend::cancel_preview_stream() {
 }
 
 VirtualChannelsBackend::~VirtualChannelsBackend() {
+    bumpSweepGeneration();   // no callback into a backend that is going away
     stop_preview_video();
 }
 
@@ -1415,6 +1424,7 @@ void VirtualChannelsBackend::onPlexTranscodeStopped(const QString &sessionId) {
 QVariantMap VirtualChannelsBackend::tune(int channelNumber) {
     cancel_preview_stream();
     m_tunedChannel = channelNumber;
+    bumpSweepGeneration();   // an in-flight sweep must not regenerate this channel
     const ChannelSchedule &sched = scheduleFor(channelNumber);
     const qint64 t = nowMs();
     return buildPlayDescriptor(channelNumber, sched, t, decideTuneIn(sched, t));
@@ -1562,6 +1572,7 @@ void VirtualChannelsBackend::onPlexStreamUrlReady(const QString &url, const QStr
 
 void VirtualChannelsBackend::release_tuner() {
     m_tunedChannel = -1;
+    bumpSweepGeneration();
     // The tracks belonged to what was airing, and nothing is now.
     m_audioStreams.clear();
     m_audioIndex = -1;
@@ -3689,6 +3700,11 @@ TrackPreference VirtualChannelsBackend::trackPreference() const {
 // Keeping the dial ahead of the clock
 // ---------------------------------------------------------------------------
 
+void VirtualChannelsBackend::bumpSweepGeneration() {
+    ++m_sweepGeneration;
+    if (m_topUpRunner) m_topUpRunner->cancel();
+}
+
 void VirtualChannelsBackend::top_up_schedules() {
     if (m_genActive) {
         qDebug("[VirtualChannels] top-up skipped: channel %d is already building", m_genChannel);
@@ -3704,35 +3720,70 @@ void VirtualChannelsBackend::top_up_schedules() {
     const qint64 now     = nowMs();
     m_topUpQueue.clear();
 
-    QFile f(channelsFilePath());
-    if (!f.open(QIODevice::ReadOnly)) return;
-    const QJsonArray channels = QJsonDocument::fromJson(f.readAll())
-                                    .object().value(QLatin1String("channels")).toArray();
-    f.close();
+    // Cancel before snapshotting: a sweep already in flight is abandoned, not
+    // queued behind this one.
+    bumpSweepGeneration();
 
-    QSet<int> preCached;
-    for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) preCached.insert(it.key());
+    vchan::ScanRequest request;
+    request.generation = m_sweepGeneration;
+    request.channelsPath = channelsFilePath();
+    request.pathFor = [root = m_dataRoot](int channelNumber) {
+        return root + QStringLiteral("/channels/schedule/%1.json").arg(channelNumber);
+    };
+    request.nowMs = now;
+    request.floorMs = floorMs;
+    request.tunedChannel = m_tunedChannel;
+    request.maxChannelsJsonBytes = vchan::kDefaultMaxChannelsJsonBytes;
 
-    for (const QJsonValue &v : channels) {
-        const int n = v.toObject().value(QLatin1String("number")).toInt(-1);
-        if (n < 0) continue;
-        if (n == m_tunedChannel) continue;
+    m_sweepPreCached.clear();
+    for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
+        m_sweepPreCached.insert(it.key());
+        vchan::CacheView view;
+        view.mtimeMs   = it->mtimeMs;
+        view.horizonEnd = it->schedule.horizonEnd();
+        view.valid     = it->schedule.isValid();
+        request.cache.insert(it.key(), view);
+    }
+    m_sweepNow    = now;
+    m_sweepFloorMs = floorMs;
 
-        const ChannelSchedule &sched = scheduleFor(n);
-        const qint64 reach = sched.isValid() ? sched.horizonEnd() - now : 0;
-        if (reach < floorMs) m_topUpQueue.append(n);
-        if (!preCached.contains(n)) invalidateCache(n);
+    m_topUpRunner->submit(request);
+}
+
+void VirtualChannelsBackend::onSweepFinished(quint64 generation) {
+    if (generation != m_sweepGeneration) return;
+
+    vchan::ScanResult result;
+    if (!m_topUpRunner->takeResult(generation, &result)) return;
+    if (!result.completed || m_genActive || m_rebuildTotal > 0) return;
+
+    if (!result.error.isEmpty())
+        qWarning("[VirtualChannels] top-up scan: %s", qPrintable(result.error));
+
+    QVector<int> dry;
+    for (const vchan::RowResult &row : result.rows) {
+        emitScheduleWarning(row.n, row);
+        if (row.loaded) {
+            CachedSchedule entry;
+            entry.mtimeMs  = row.mtimeMs;
+            entry.error    = row.warning;
+            entry.schedule = row.schedule;
+            m_cache.insert(row.n, entry);
+        }
+        if (!m_sweepPreCached.contains(row.n)) invalidateCache(row.n);
+        const qint64 reach = row.valid ? row.horizonEnd - m_sweepNow : 0;
+        if (reach < m_sweepFloorMs) dry.append(row.n);
     }
 
-    if (m_topUpQueue.isEmpty()) {
+    if (dry.isEmpty()) {
         qDebug("[VirtualChannels] top-up: nothing is close to running dry");
         return;
     }
 
     qDebug("[VirtualChannels] top-up: %lld channel(s) within a day of running dry "
            "(building %d day(s) ahead)",
-           static_cast<long long>(m_topUpQueue.size()), schedule_days());
-    m_rebuildQueue = m_topUpQueue;
+           static_cast<long long>(dry.size()), schedule_days());
+    m_rebuildQueue = dry;
     m_topUpQueue.clear();
     regenerate(m_rebuildQueue.takeFirst());
 }
@@ -3956,6 +4007,7 @@ void VirtualChannelsBackend::rebuild_all() {
     }
 
     m_rebuildTotal  = int(m_rebuildQueue.size());
+    bumpSweepGeneration();   // a sweep finishing now must not add to this rebuild
     m_rebuildOk     = 0;
     m_rebuildFailed = 0;
     qInfo("[VirtualChannels] rebuild all: %d channels", m_rebuildTotal);
