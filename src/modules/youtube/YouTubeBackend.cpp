@@ -1671,14 +1671,23 @@ void YouTubeBackend::launchHlsResolve(const QString &videoId, const QString &res
                                      + QStringLiteral(".m3u8");
                 QSaveFile f(path);
                 bool committed = false;
+                const QByteArray bytes = shaped.toUtf8();
                 if (f.open(QIODevice::WriteOnly)) {
-                    const QByteArray bytes = shaped.toUtf8();
                     const qint64 written = f.write(bytes);
                     // QFile buffers: an RLIMIT_FSIZE short write can report a
                     // full count here and only fail at commit()'s flush.
                     committed = (written == bytes.size())
                              && (f.error() == QFileDevice::NoError)
                              && f.commit();
+                    // Qt versions differ on whether a flush failure at commit()
+                    // is reported as an error (6.4/6.7 can return true after a
+                    // short write under RLIMIT_FSIZE). Verify what actually
+                    // landed on disk before handing the path to mpv.
+                    if (committed) {
+                        QFile served(path);
+                        committed = served.open(QIODevice::ReadOnly)
+                                 && served.readAll() == bytes;
+                    }
                 }
                 if (committed) {
                     playlistPath = path;
