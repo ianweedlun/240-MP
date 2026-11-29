@@ -42,12 +42,12 @@ function(auth_gate_red_target name extra_flags)
     target_link_options(${name} PRIVATE ${extra_flags})
 endfunction()
 
-auth_gate_red_target(red_plain "")
-auth_gate_red_target(red_ubsan "${_ubsan}")
-auth_gate_red_target(red_asan "${_asan}")
+auth_gate_red_target(authprod_red_plain "")
+auth_gate_red_target(authprod_red_ubsan "${_ubsan}")
+auth_gate_red_target(authprod_red_asan "${_asan}")
 
-foreach(_arm green_ubsan green_asan)
-    if(_arm STREQUAL "green_ubsan")
+foreach(_arm authprod_green_ubsan authprod_green_asan)
+    if(_arm STREQUAL "authprod_green_ubsan")
         set(_flags "${_ubsan}")
     else()
         set(_flags "${_asan}")
@@ -70,9 +70,9 @@ enable_testing()
 foreach(_mode pin ubsan asan plain)
     add_test(NAME yt-auth-expires-product-gate-${_mode}
         COMMAND ${Python3_EXECUTABLE} ${GATE_DIR}/check_gate.py
-            --bindir $<TARGET_FILE_DIR:red_ubsan>
+            --bindir $<TARGET_FILE_DIR:authprod_red_ubsan>
             --mode ${_mode})
-    set_tests_properties(yt-auth-expires-cast-gate-${_mode} PROPERTIES
+    set_tests_properties(yt-auth-expires-product-gate-${_mode} PROPERTIES
         TIMEOUT 240 RUN_SERIAL TRUE
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=0;ASAN_OPTIONS=detect_leaks=1:halt_on_error=0:abort_on_error=0")
 endforeach()

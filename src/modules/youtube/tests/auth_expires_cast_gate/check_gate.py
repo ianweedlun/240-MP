@@ -136,7 +136,7 @@ def handler_counts(bin_dir):
     counts = {}
     if not nm:
         return counts
-    for name in ("red_plain", "red_ubsan", "red_asan", "green_ubsan", "green_asan"):
+    for name in ("authprod_red_plain", "authprod_red_ubsan", "authprod_red_asan", "authprod_green_ubsan", "authprod_green_asan"):
         b = pathlib.Path(bin_dir) / name
         if not b.exists():
             continue
@@ -152,12 +152,12 @@ def handler_counts(bin_dir):
 def check_handlers(bin_dir, errors):
     counts = handler_counts(bin_dir)
     print("nm float_cast handlers:", json.dumps(counts, sort_keys=True))
-    if counts.get("red_ubsan", {}).get("float_cast", 0) < 1:
+    if counts.get("authprod_red_ubsan", {}).get("float_cast", 0) < 1:
         fail(errors, "red_ubsan has no float_cast handler; UB would be invisible")
-    for name in ("red_plain", "red_asan"):
+    for name in ("authprod_red_plain", "authprod_red_asan"):
         if counts.get(name, {}).get("float_cast", 0) != 0:
             fail(errors, "%s unexpectedly carries a float_cast handler" % name)
-    for name in ("green_ubsan", "green_asan"):
+    for name in ("authprod_green_ubsan", "authprod_green_asan"):
         if counts.get(name, {}).get("float_cast_abort", 0) != 0:
             fail(errors, "%s carries __ubsan_handle_float_cast_overflow_abort" % name)
 
@@ -286,14 +286,14 @@ def check_behavior(recs, label, is_green, expect_red, now, errors):
 def check_ubsan(bin_dir, errors, expect_red):
     check_handlers(bin_dir, errors)
     now = int(time.time())
-    red = arm(pathlib.Path(bin_dir) / "red_ubsan")
-    green = arm(pathlib.Path(bin_dir) / "green_ubsan")
+    red = arm(pathlib.Path(bin_dir) / "authprod_red_ubsan")
+    green = arm(pathlib.Path(bin_dir) / "authprod_green_ubsan")
     print("[ubsan] RED")
-    check_driver(red, "red_ubsan", errors)
-    check_behavior(red, "red_ubsan", False, False, now, errors)
+    check_driver(red, "authprod_red_ubsan", errors)
+    check_behavior(red, "authprod_red_ubsan", False, False, now, errors)
     print("[ubsan] GREEN")
-    check_driver(green, "green_ubsan", errors)
-    check_behavior(green, "green_ubsan", True, expect_red, now, errors)
+    check_driver(green, "authprod_green_ubsan", errors)
+    check_behavior(green, "authprod_green_ubsan", True, expect_red, now, errors)
     for c in CASES:
         nred = sum(1 for ln in red[c]["ubsan"] if UBSAN_MSG in ln)
         ngreen = sum(1 for ln in green[c]["ubsan"] if UBSAN_MSG in ln)
@@ -311,7 +311,7 @@ def check_ubsan(bin_dir, errors, expect_red):
 
 def check_asan(bin_dir, errors, expect_red):
     now = int(time.time())
-    for name, is_green in (("red_asan", False), ("green_asan", True)):
+    for name, is_green in (("authprod_red_asan", False), ("authprod_green_asan", True)):
         recs = arm(pathlib.Path(bin_dir) / name)
         print("[asan]", name)
         check_driver(recs, name, errors)
@@ -325,10 +325,10 @@ def check_asan(bin_dir, errors, expect_red):
 
 def check_plain(bin_dir, errors):
     now = int(time.time())
-    recs = arm(pathlib.Path(bin_dir) / "red_plain")
+    recs = arm(pathlib.Path(bin_dir) / "authprod_red_plain")
     print("[plain] red_plain")
-    check_driver(recs, "red_plain", errors)
-    check_behavior(recs, "red_plain", False, False, now, errors)
+    check_driver(recs, "authprod_red_plain", errors)
+    check_behavior(recs, "authprod_red_plain", False, False, now, errors)
     for c in CASES:
         if recs[c]["ubsan"] or recs[c]["asan"]:
             fail(errors, "red_plain/%s has sanitizer output" % c)
