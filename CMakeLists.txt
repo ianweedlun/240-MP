@@ -1060,6 +1060,81 @@ if(BUILD_CFG01_TESTS)
     endif()
 endif()
 
+# VC-PREVIEW-TUNE-URL-CROSSWALK-01: checked-in two-sided regression for a
+# cancelled preview reply being consumed as a tune. The GREEN entry drives the
+# real VirtualChannelsBackend through the production tagged signals emitted by
+# the fake backends. Point VCHAN_CROSSWALK_SOURCE_ROOT at the pinned pre-fix
+# tree to replay the RED discriminator (untagged replies) in a separate build.
+option(BUILD_TESTS "Build the unit test suite" OFF)
+if(BUILD_TESTS)
+    set(VCHAN_CROSSWALK_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
+        "Source root whose VirtualChannelsBackend.cpp/.h is compiled into the crosswalk regression")
+    set(_vcx "${VCHAN_CROSSWALK_SOURCE_ROOT}/src/modules/virtual_channels")
+    add_executable(vchan-crosswalk-tests
+        src/tests/VirtualChannelsCrosswalkTest.cpp
+        # AUTOMOC needs these listed explicitly: they declare QObjects with no
+        # same-named source. They stay in this tree in both arms; only the VC
+        # backend source is swapped by VCHAN_CROSSWALK_SOURCE_ROOT.
+        src/modules/virtual_channels/tests/FakeMediaServer.h
+        src/modules/virtual_channels/tests/FakePlexServer.h
+        src/modules/virtual_channels/tests/FakeJellyfinServer.h
+        ${_vcx}/VirtualChannelsBackend.cpp
+        ${_vcx}/ChannelSchedule.cpp
+        ${_vcx}/PathGuard.cpp
+        ${_vcx}/ChannelTuner.cpp
+        ${_vcx}/TrackChoice.cpp
+        ${_vcx}/ScheduleGenerator.cpp
+        ${_vcx}/DurationProbe.cpp
+        ${_vcx}/MediaServerSource.cpp
+        ${_vcx}/SubjectEngine.cpp
+        ${_vcx}/Catalog.cpp
+        ${_vcx}/TVDBAuth.cpp
+        ${_vcx}/TVDBNetworkResolver.cpp
+        ${_vcx}/LocalLibrary.cpp
+        ${_vcx}/LibraryDb.cpp
+        src/util/ConfigFile.cpp)
+    set_target_properties(vchan-crosswalk-tests PROPERTIES
+        AUTOMOC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(vchan-crosswalk-tests PRIVATE
+        "${VCHAN_CROSSWALK_SOURCE_ROOT}/src/modules/virtual_channels"
+        src src/modules/virtual_channels src/modules/virtual_channels/tests)
+    target_link_libraries(vchan-crosswalk-tests PRIVATE Qt6::Core Qt6::Network Qt6::Test)
+    if(Qt6Sql_FOUND)
+        target_link_libraries(vchan-crosswalk-tests PRIVATE Qt6::Sql)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vchan-crosswalk-tests PRIVATE -Wall -Wextra)
+    endif()
+    enable_testing()
+    if ("${VCHAN_CROSSWALK_SOURCE_ROOT}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
+        set(_vcx_ctest_env "QT_QPA_PLATFORM=offscreen")
+        # Six controls are meaningful only on the fixed source: on the pinned
+        # snapshot the fast-preview/tune control hits the same crosswalk defect.
+        add_test(NAME vchan-crosswalk-controls COMMAND vchan-crosswalk-tests
+            controlPreviewAlone controlTuneAlone controlFastHealthy
+            controlEmptyUrlOffAir controlCancelNoop controlUrlTimerState)
+        set_tests_properties(vchan-crosswalk-controls PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env}" TIMEOUT 120)
+        add_test(NAME vchan-crosswalk-green COMMAND vchan-crosswalk-tests
+            discriminatorPlex discriminatorServer generationAdvance legacyNoTagFailClosed)
+        set_tests_properties(vchan-crosswalk-green PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env}" TIMEOUT 120)
+    else()
+        # The pinned snapshot has no tagged reply slot: drive the legacy
+        # signal in both RED cases. One asserts fixed behavior and FAILS BY
+        # DESIGN; the other asserts the exact known-bad discriminator.
+        set(_vcx_ctest_env "QT_QPA_PLATFORM=offscreen;VCHAN_CROSSWALK_DELIVERY=legacy")
+        add_test(NAME vchan-crosswalk-red COMMAND vchan-crosswalk-tests
+            discriminatorPlex discriminatorServer)
+        set_tests_properties(vchan-crosswalk-red PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env}" TIMEOUT 120)
+        add_test(NAME vchan-crosswalk-red-evidence COMMAND vchan-crosswalk-tests
+            discriminatorPlex discriminatorServer)
+        set_tests_properties(vchan-crosswalk-red-evidence PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env};VCHAN_CROSSWALK_EXPECT=red" TIMEOUT 120)
+    endif()
+endif()
+
 option(BUILD_VCHAN_TESTS "Build the virtual-channels scheduling tests" OFF)
 if(BUILD_VCHAN_TESTS)
     add_executable(vchan-tests

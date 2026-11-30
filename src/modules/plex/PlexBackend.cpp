@@ -1155,6 +1155,14 @@ static QString loggableUrl(QString u) {
 void PlexBackend::build_stream_url(const QString &ratingKey,
                                    const QString &partKey,
                                    const QString &sessionId) {
+    build_stream_url(ratingKey, partKey, sessionId,
+                     int(StreamFlow::None), 0);
+}
+
+void PlexBackend::build_stream_url(const QString &ratingKey,
+                                   const QString &partKey,
+                                   const QString &sessionId,
+                                   int flow, quint64 generation) {
     Q_UNUSED(ratingKey); // kept for the QML call-site's positional arity; stream URL is built from partKey+session
     QString uri = serverUrl();
     QString token = serverToken();
@@ -1167,7 +1175,8 @@ void PlexBackend::build_stream_url(const QString &ratingKey,
                 + "&X-Plex-Session-Identifier=" + sessionId;
     qInfo("[Plex] playback DIRECT for %s -> %s",
           qPrintable(ratingKey), qPrintable(loggableUrl(url)));
-    emit streamUrlReady(url, token);
+    if (flow == int(StreamFlow::None)) emit streamUrlReady(url, token);
+    else emit streamUrlReadyTagged(url, token, flow, generation);
 }
 
 // ---------------------------------------------------------------------------
@@ -2815,6 +2824,14 @@ void PlexBackend::request_transcode(const QString &ratingKey, const QString &par
                                     const QString &sessionId,
                                     const QString &audioId, const QString &subtitleId,
                                     int offsetMs) {
+    request_transcode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                      int(StreamFlow::None), 0);
+}
+
+void PlexBackend::request_transcode(const QString &ratingKey, const QString &partKey,
+                                    const QString &sessionId,
+                                    const QString &audioId, const QString &subtitleId,
+                                    int offsetMs, int flow, quint64 generation) {
     const QString uri = serverUrl(), token = serverToken(), quality = videoQuality();
     qInfo("[Plex] playback TRANSCODE for %s at offset %d s, cap %s kbps",
           qPrintable(ratingKey), offsetMs / 1000, qPrintable(quality));
@@ -2832,9 +2849,11 @@ void PlexBackend::request_transcode(const QString &ratingKey, const QString &par
     auto *decision = m_nam->get(dreq);
     ignoreSslErrors(decision);
     connect(decision, &QNetworkReply::finished, this,
-            [this, decision, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs]() {
+            [this, decision, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+             flow, generation]() {
         decision->deleteLater();
-        startTranscode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs);
+        startTranscode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                       flow, generation);
     });
 }
 
@@ -2842,6 +2861,14 @@ void PlexBackend::startTranscode(const QString &ratingKey, const QString &partKe
                                  const QString &sessionId,
                                  const QString &audioId, const QString &subtitleId,
                                  int offsetMs) {
+    startTranscode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                   int(StreamFlow::None), 0);
+}
+
+void PlexBackend::startTranscode(const QString &ratingKey, const QString &partKey,
+                                 const QString &sessionId,
+                                 const QString &audioId, const QString &subtitleId,
+                                 int offsetMs, int flow, quint64 generation) {
     const QString uri = serverUrl(), token = serverToken(), quality = videoQuality();
     QUrl url(uri + "/video/:/transcode/universal/start.m3u8");
     url.setQuery(transcodeQuery(ratingKey, sessionId, quality, clientId(),
@@ -2854,12 +2881,15 @@ void PlexBackend::startTranscode(const QString &ratingKey, const QString &partKe
     auto *reply = m_nam->get(req);
     ignoreSslErrors(reply);
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, token, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs]() {
+            [this, reply, token, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+             flow, generation]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 498) {
-                handle498([this, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs]{
-                    request_transcode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs);
+                handle498([this, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                           flow, generation]{
+                    request_transcode(ratingKey, partKey, sessionId, audioId, subtitleId,
+                                      offsetMs, flow, generation);
                 }); return;
             }
             emit errorOccurred("TRANSCODE FAILED: " + reply->errorString()); return;
@@ -2882,7 +2912,8 @@ void PlexBackend::startTranscode(const QString &ratingKey, const QString &partKe
             streamUrl = reply->url().toString();
         }
         qInfo("[Plex] transcode stream for mpv: %s", qPrintable(loggableUrl(streamUrl)));
-        emit streamUrlReady(streamUrl, token);
+        if (flow == int(StreamFlow::None)) emit streamUrlReady(streamUrl, token);
+        else emit streamUrlReadyTagged(streamUrl, token, flow, generation);
     });
 }
 
