@@ -305,7 +305,9 @@ static bool parseRssFeed(const QByteArray &data, const QString &channelId,
     bool inEntry = false;
     QString videoId, title, altLink;
     QDateTime published;
+    constexpr int kMaxEntries = 100;  // aligned with kMaxFeedItems (YouTubeBackend.h)
     while (!xml.atEnd()) {
+        if (videos->size() >= kMaxEntries) break;
         xml.readNext();
         if (xml.isStartElement()) {
             const auto name = xml.name();
@@ -358,9 +360,15 @@ void YouTubeBackend::refreshChannel(const QString &channelId) {
         reply->deleteLater();
         ChannelEntry &e = m_channels[channelId];
         if (reply->error() == QNetworkReply::NoError) {
+            // YT-RSS-FEED-UNBOUNDED-01: readAll() copies the reply buffer (~2x
+            // resident). 2 MiB is >100x a real 100-entry feed (~18 KiB) and bounds
+            // that cost to ~4 MiB. Oversized replies skip readAll() entirely; the
+            // failure path below keeps the last good cache and retries later.
+            constexpr qint64 kMaxFeedBytes = 2 * 1024 * 1024;
+            const bool oversized = reply->bytesAvailable() > kMaxFeedBytes;
             QString name;
             QVariantList videos;
-            if (parseRssFeed(reply->readAll(), channelId, &name, &videos)) {
+            if (!oversized && parseRssFeed(reply->readAll(), channelId, &name, &videos)) {
                 for (QVariant &v : videos) {
                     QVariantMap m = v.toMap();
                     m["channelName"] = name;
