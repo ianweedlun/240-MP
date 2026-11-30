@@ -52,7 +52,10 @@ constexpr char kResolution[] = "720p";
 constexpr int kCap = 720;
 
 // Absolute URIs so filterMaster()'s absolutize() is a no-op and the shaped
-// bytes are exactly the pinned 357-byte two-variant master from the evidence.
+// bytes are deterministic. kHealthyMaster is a REAL two-variant master (720p +
+// 360p, both bound to the same AUDIO group); single-presentation shaping
+// collapses it to the one best sub-cap variant, so the shaped output must be
+// the 249-byte single-STREAM-INF master — see expectServed().
 constexpr char kHealthyMaster[] =
     "#EXTM3U\n"
     "#EXT-X-VERSION:3\n"
@@ -462,7 +465,12 @@ void expectServed(const ProductResult &r)
     QCOMPARE(r.liveHlsOk, 1);
     QVERIFY(r.cacheEntry);
     QVERIFY(!r.cachePath.isEmpty());
-    QCOMPARE(r.expected.size(), 357);
+    QCOMPARE(r.expected.size(), 249);
+    // Single-presentation contract: exactly ONE STREAM-INF survives, the 720p
+    // variant, and it still binds its audio group so A/V stays together.
+    QCOMPARE(r.expected.count("#EXT-X-STREAM-INF:"), 1);
+    QVERIFY(r.expected.contains("RESOLUTION=1280x720"));
+    QVERIFY(r.expected.contains("URI=\"https://example.com/live/audio/eng.m3u8\""));
     QCOMPARE(r.committedBytes, r.expected);
 }
 
@@ -487,7 +495,7 @@ private slots:
 void YtHlsShapedWriteRegressionTest::initTestCase()
 {
     QNetworkProxy::setApplicationProxy(QNetworkProxy::NoProxy);
-    QCOMPARE(shapedFrom(QByteArray(kHealthyMaster)).size(), 357);
+    QCOMPARE(shapedFrom(QByteArray(kHealthyMaster)).size(), 249);
 }
 
 // Negative control: the pinned pre-fix block must still exhibit the defect.
@@ -497,7 +505,7 @@ void YtHlsShapedWriteRegressionTest::legacyShortWriteClobbersByDesign()
                                      shapedFrom(QByteArray(kHealthyMaster)));
     QVERIFY(r.setupOk);
     QVERIFY(r.attempted);
-    QCOMPARE(r.expected.size(), 357);
+    QCOMPARE(r.expected.size(), 249);
     QVERIFY2(!r.returnedPath.isEmpty(), "pre-fix oracle stopped returning the truncated path");
     QCOMPARE(r.disk.size(), 16);
     QCOMPARE(r.disk, r.expected.left(16));
@@ -538,7 +546,7 @@ void YtHlsShapedWriteRegressionTest::fixedShortWriteFailsClean()
     const ProductResult r = runProduct(QStringLiteral("short-write-rlimit"),
                                        QByteArray(kHealthyMaster));
     QVERIFY(r.setupOk);
-    QCOMPARE(r.expected.size(), 357);
+    QCOMPARE(r.expected.size(), 249);
     expectFailClean(r);
 }
 
