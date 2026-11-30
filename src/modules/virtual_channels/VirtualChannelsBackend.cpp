@@ -5821,7 +5821,13 @@ QVector<DayPlan> VirtualChannelsBackend::readPlans(const QJsonObject &channel) {
             block.id      = nextId++;
             block.name    = bo.value(QLatin1String("name")).toString().trimmed();
             block.ref     = bo.value(QLatin1String("ref")).toString().trimmed();
-            block.minutes = bo.value(QLatin1String("minutes")).toInt(0);
+            // Persisted JSON is hand-editable and survives restart, so the UI
+            // edit path's bound can be bypassed. Clamp oversized minutes here
+            // too. Leave non-positive values alone: a missing key's toInt(0)
+            // default must still be rejected by PlanBlock::isValid(), rather
+            // than promoted into a phantom 1-minute block.
+            const int rawMinutes = bo.value(QLatin1String("minutes")).toInt(0);
+            block.minutes = rawMinutes > 0 ? qBound(1, rawMinutes, 24 * 60) : rawMinutes;
             for (const QJsonValue &f : bo.value(QLatin1String("intros")).toArray())
                 if (!f.toString().trimmed().isEmpty()) block.intros << f.toString().trimmed();
             for (const QJsonValue &f : bo.value(QLatin1String("outros")).toArray())
