@@ -80,6 +80,15 @@ inline QString absolutize(const QString &uri, const QUrl &base)
     return base.resolved(QUrl(uri)).toString();
 }
 
+// The shaped playlist is handed to mpv with --ytdl=no, so a URI with any other
+// scheme would be opened as a local file or a non-network resource. QUrl::resolved()
+// leaves absolute URIs untouched, so check the scheme after resolving.
+inline bool isHttpUrl(const QString &resolvedString)
+{
+    const QString scheme = QUrl(resolvedString).scheme().toLower();
+    return scheme == QLatin1String("http") || scheme == QLatin1String("https");
+}
+
 // Returns the rewritten master playlist, or an empty string when the input is
 // not a usable master (no #EXTM3U header, no variant, invalid cap). When no
 // variant fits the cap the lowest known resolution still wins — a live event
@@ -130,6 +139,10 @@ inline QString filterMaster(const QString &master, const QUrl &baseUrl, int maxH
                     r.groupId = attrValue(attrs, QStringLiteral("GROUP-ID"));
                     r.tagLine = line;
                     r.uri = attrValue(attrs, QStringLiteral("URI"));
+                    // A non-http(s) rendition would be rewritten into the playlist
+                    // verbatim; drop it instead of letting mpv open it locally.
+                    if (!r.uri.isEmpty() && !isHttpUrl(absolutize(r.uri, baseUrl)))
+                        continue;
                     renditions.append(r);
                 }
             }
@@ -138,7 +151,10 @@ inline QString filterMaster(const QString &master, const QUrl &baseUrl, int maxH
         // Non-comment line: the URI of a pending STREAM-INF.
         if (pendingInf) {
             pending.uri = line;
-            variants.append(pending);
+            // Filter before selection so a rejected URI can never become the
+            // lowest-known-resolution/bandwidth fallback and reach the output.
+            if (isHttpUrl(absolutize(pending.uri, baseUrl)))
+                variants.append(pending);
             pendingInf = false;
         }
     }

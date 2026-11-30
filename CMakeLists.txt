@@ -366,6 +366,19 @@ if(BUILD_TESTS)
     enable_testing()
     add_test(NAME retroarch-backend COMMAND retroarch-tests)
 
+    # LOCAL-FILES-HISTORY-CLOBBER-01: corrupt resume history must be
+    # quarantined and write-protected, valid writes must be atomic. QtCore only.
+    add_executable(local-files-history-tests
+        src/modules/local_files/tests/LocalFilesHistoryTest.cpp
+        src/modules/local_files/LocalFilesBackend.cpp
+        src/util/ConfigFile.cpp)
+    set_target_properties(local-files-history-tests PROPERTIES AUTOMOC ON)
+    target_link_libraries(local-files-history-tests PRIVATE Qt6::Core Qt6::Test)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(local-files-history-tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME local-files-history COMMAND local-files-history-tests)
+
     # RETRO-THUMB-CACHE: pure mtime+size manifest cache (hit/invalidate/bounds/
     # tie-break/timing gates). QtCore only — no backend, no QML, no display.
     add_executable(thumbnail-manifest-cache-tests
@@ -473,6 +486,60 @@ if(BUILD_TESTS)
         target_compile_options(writefile-probe-tests PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME writefile-probe COMMAND writefile-probe-tests)
+
+    # WEATHER-NWS-TIMEOUT-01 two-sided gate (t_586af983). RED compiles the
+    # sha256-pinned verbatim pre-fix nwsRequest() slice; GREEN compiles the
+    # function extracted verbatim from the shipped WeatherBackend.cpp at build
+    # time (the real bounded transfer timeout). Same driver, run_gate.py judges.
+    option(WEATHER_NWS_GATE_GREEN_PRE
+        "Compile the WEATHER-NWS gate GREEN arm from the pinned pre-fix fixture (control only)" OFF)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(NWS_GATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/weather/tests/weather_nws_timeout_gate)
+    set(NWS_GATE_PRODUCT ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/weather/WeatherBackend.cpp)
+    set(NWS_GATE_GEN ${CMAKE_CURRENT_BINARY_DIR}/weather-nws-timeout-gate/green)
+    file(MAKE_DIRECTORY ${NWS_GATE_GEN})
+    add_custom_command(
+        OUTPUT ${NWS_GATE_GEN}/nws_request.h
+        COMMAND ${Python3_EXECUTABLE} ${NWS_GATE_DIR}/extract_nws_request.py
+                --source ${NWS_GATE_PRODUCT} --out ${NWS_GATE_GEN}/nws_request.h
+        DEPENDS ${NWS_GATE_DIR}/extract_nws_request.py ${NWS_GATE_PRODUCT}
+        COMMENT "Extract shipped nwsRequest() for WEATHER-NWS-TIMEOUT-01 GREEN arm"
+        VERBATIM)
+    add_custom_target(weather_nws_green_header DEPENDS ${NWS_GATE_GEN}/nws_request.h)
+
+    add_executable(weather-nws-timeout-gate-red ${NWS_GATE_DIR}/driver.cpp)
+    target_include_directories(weather-nws-timeout-gate-red PRIVATE ${NWS_GATE_DIR}/red)
+    target_link_libraries(weather-nws-timeout-gate-red PRIVATE Qt6::Core Qt6::Network)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(weather-nws-timeout-gate-red PRIVATE -Wall -Wextra)
+    endif()
+
+    add_executable(weather-nws-timeout-gate-green ${NWS_GATE_DIR}/driver.cpp)
+    add_dependencies(weather-nws-timeout-gate-green weather_nws_green_header)
+    if(WEATHER_NWS_GATE_GREEN_PRE)
+        # Control builds only: GREEN becomes the pinned pre-fix text, so the
+        # default 'fixed' expectation must fail and --expect defect must pass.
+        target_include_directories(weather-nws-timeout-gate-green PRIVATE ${NWS_GATE_DIR}/red)
+    else()
+        target_include_directories(weather-nws-timeout-gate-green PRIVATE ${NWS_GATE_GEN})
+    endif()
+    target_link_libraries(weather-nws-timeout-gate-green PRIVATE Qt6::Core Qt6::Network)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(weather-nws-timeout-gate-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME weather-nws-timeout-gate
+        COMMAND ${Python3_EXECUTABLE} ${NWS_GATE_DIR}/run_gate.py
+            --red-driver $<TARGET_FILE:weather-nws-timeout-gate-red>
+            --green-driver $<TARGET_FILE:weather-nws-timeout-gate-green>
+            --red-fixture ${NWS_GATE_DIR}/red/nws_request.h
+            --green-source ${NWS_GATE_GEN}/nws_request.h
+            --product-source ${NWS_GATE_PRODUCT}
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/weather-nws-timeout-gate-evidence)
+    set_tests_properties(weather-nws-timeout-gate PROPERTIES
+        TIMEOUT 180
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
     # AppCore -> weather module proxy (issue #53): app-level views load outside
     # the weather module's QQml scope where the module-scope "weatherBackend"
@@ -1655,6 +1722,48 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME yt-hls-select COMMAND yt-hls-select-tests)
 
+    # YT-HLS-SHAPED-URI-SCHEME-01 two-sided gate (t_b2d37240). RED compiles a
+    # sha256-pinned verbatim pre-fix YtHlsSelect.h fixture; GREEN compiles the
+    # SHIPPED src/util/YtHlsSelect.h from the same driver and case table. Delete
+    # either guard path (AUDIO rendition or variant) and GREEN goes red. The
+    # include override exists only for two-sided control runs; the default is
+    # always the shipped product header. See
+    # src/tests/yt-hls-scheme-guard/README.md.
+    set(YTLS_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/yt-hls-scheme-guard)
+    set(YTLS_PRODUCT_INCLUDE "${CMAKE_SOURCE_DIR}/src/util"
+        CACHE PATH "YtHlsSelect.h include dir compiled into the GREEN arm (default: shipped header)")
+
+    add_executable(yt-hls-scheme-guard-red
+        ${YTLS_GUARD_DIR}/driver.cpp ${YTLS_GUARD_DIR}/cases.h)
+    set_target_properties(yt-hls-scheme-guard-red PROPERTIES AUTOMOC OFF)
+    target_include_directories(yt-hls-scheme-guard-red PRIVATE
+        ${YTLS_GUARD_DIR}/red ${YTLS_GUARD_DIR})
+    target_link_libraries(yt-hls-scheme-guard-red PRIVATE Qt6::Core)
+
+    add_executable(yt-hls-scheme-guard-green
+        ${YTLS_GUARD_DIR}/driver.cpp ${YTLS_GUARD_DIR}/cases.h)
+    set_target_properties(yt-hls-scheme-guard-green PROPERTIES AUTOMOC OFF)
+    target_include_directories(yt-hls-scheme-guard-green PRIVATE
+        ${YTLS_PRODUCT_INCLUDE} ${YTLS_GUARD_DIR})
+    target_link_libraries(yt-hls-scheme-guard-green PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(yt-hls-scheme-guard-red PRIVATE -Wall -Wextra)
+        target_compile_options(yt-hls-scheme-guard-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME yt-hls-scheme-guard
+        COMMAND ${Python3_EXECUTABLE}
+            ${YTLS_GUARD_DIR}/run_yt_hls_scheme_guard.py
+            --red-driver $<TARGET_FILE:yt-hls-scheme-guard-red>
+            --green-driver $<TARGET_FILE:yt-hls-scheme-guard-green>
+            --fixture ${YTLS_GUARD_DIR}/red/YtHlsSelect.h
+            --expected-fixture-sha256 cc23314dbb73b1d65f8b40265d3e75bb362a6b95417a87a70fd4d2b54e2d1178
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/yt-hls-scheme-guard-evidence)
+    set_tests_properties(yt-hls-scheme-guard PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Subscription-union dedup (#128): videoId repeat + live double-post
     # collapse, with the far-apart same-title and missing-metadata safety arms.
     add_executable(yt-feed-dedup-tests
@@ -1999,6 +2108,54 @@ if(BUILD_TESTS)
     add_test(NAME mpv-instance-socket COMMAND mpv-instance-socket-tests)
     set_tests_properties(mpv-instance-socket PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+endif()
+
+# VC-DURATION-CAST-UB-01: two-sided gate for the guarded duration conversion.
+# Independent opt-in: the RED arms compile a byte-pinned defective body and the
+# GREEN arms compile the real product TU, so this stays off in normal builds.
+option(BUILD_VC_DURATION_CAST_GATE "Build the VC duration cast two-sided gate" OFF)
+if(BUILD_VC_DURATION_CAST_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/virtual_channels/tests/duration_cast_gate)
+endif()
+
+# YT-SPONSOR-STAMP-CAST-UB-01: two-sided gate for the guarded persisted
+# fetchedAt load. RED arms compile the pinned pre-fix blocks, GREEN compiles
+# the real YouTubeBackend TU; independent opt-in, off in normal builds.
+option(BUILD_YT_SPONSOR_STAMP_GATE "Build the sponsor fetchedAt two-sided gate" OFF)
+if(BUILD_YT_SPONSOR_STAMP_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/youtube/tests/stamp_cast_gate)
+endif()
+
+# YT-AUTH-EXPIRES-CAST-UB-01: two-sided gate for the persisted OAuth expires
+# double->qint64 cast. Self-contained (sha256-pinned verbatim fragments + the
+# guarded load), so it runs deterministically before or after the product fix.
+# Independent opt-in, off in normal builds.
+option(BUILD_YT_AUTH_EXPIRES_CAST_GATE "Build the YouTube auth expires cast two-sided gate" OFF)
+if(BUILD_YT_AUTH_EXPIRES_CAST_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/youtube/tests/auth_cast_gate)
+endif()
+
+# YT-AUTH-EXPIRES-CAST-UB-01: real-product companion gate for the guarded
+# persisted `expires` load. RED compiles the pinned pre-fix cast + consumer,
+# GREEN the real YouTubeBackend TU; independent opt-in, off in normal builds.
+option(BUILD_YT_AUTH_EXPIRES_PRODUCT_GATE "Build the YouTube auth expires real-product two-sided gate" OFF)
+if(BUILD_YT_AUTH_EXPIRES_PRODUCT_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/youtube/tests/auth_expires_cast_gate)
+endif()
+
+# WEATHER-NET-QROUND-UB-01: two-sided gate for guarded qRound on network
+# weather JSON values (Open-Meteo current + NWS observation overlay) and the
+# 16-point compass helper. RED compiles three sha256-pinned verbatim pre-fix
+# blocks, GREEN compiles the real WeatherCodes.h guard helpers. Independent
+# opt-in, off in normal builds.
+option(BUILD_WEATHER_QROUND_GATE "Build the weather network qRound two-sided gate" OFF)
+if(BUILD_WEATHER_QROUND_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/weather/tests/weather_qround_gate)
 endif()
 
 include(CPack)

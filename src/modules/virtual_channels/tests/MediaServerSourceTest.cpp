@@ -99,6 +99,21 @@ int runMediaServerSourceTests() {
         check(MediaServerSource::itemToMedia(odd, SlotSource::Emby, &mi), "fractional ms maps");
         checkEq(mi.durMs, 1200000, "fractional milliseconds truncate, not corrupt");
 
+        // VC-DURATION-CAST-UB-01: numeric strings and int durations are accepted
+        // policy, not incidental behavior. A future strict QMetaType::Double
+        // guard would drop both (Plex emits QVariant(int)) and fail here.
+        QVariantMap stringDur = FakeMediaServer::episode("e10", "sA", "Alpha", 1, 1, 0.0);
+        stringDur.insert(QStringLiteral("duration"), QStringLiteral("90000"));
+        check(MediaServerSource::itemToMedia(stringDur, SlotSource::Jellyfin, &mi),
+              "numeric-string duration maps");
+        checkEq(mi.durMs, 90000, "numeric-string duration is parsed as milliseconds");
+
+        QVariantMap intDur = FakeMediaServer::episode("e11", "sA", "Alpha", 1, 1, 0.0);
+        intDur.insert(QStringLiteral("duration"), 90000); // Plex emits QVariant(int)
+        check(MediaServerSource::itemToMedia(intDur, SlotSource::Plex, &mi),
+              "int duration maps (Plex path)");
+        checkEq(mi.durMs, 90000, "int duration is taken as milliseconds");
+
         QVariantMap noDur = FakeMediaServer::episode("e2", "sA", "Alpha", 1, 1, 0.0);
         check(!MediaServerSource::itemToMedia(noDur, SlotSource::Jellyfin, &mi),
               "no duration is refused");

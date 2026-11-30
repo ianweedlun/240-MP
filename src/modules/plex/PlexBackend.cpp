@@ -20,6 +20,8 @@
 #include <QDateTime>
 #include <QRandomGenerator>
 
+#include <cmath>
+
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/bio.h>
@@ -415,6 +417,21 @@ QString PlexBackend::buildDeviceJwt(EVP_PKEY *key, const QString &keyId,
     return QString::fromLatin1(sigInput + '.' + sigB64);
 }
 
+// PLEX-JWT-EXP-CAST-UB-01: a persisted exp is a user-editable JSON number.
+// Casting an out-of-range double to qint64 is undefined behaviour, and a
+// resulting INT64_MIN wraps again on `exp - 86400`, flipping the refresh
+// decision. Reject anything that is not a finite, nonnegative number that fits
+// a qint64; 2^63 is the first double past INT64_MAX. Rejected values return 0
+// so callers keep treating them as expired.
+static qint64 jwtExpToQint64(const QJsonValue &v) {
+    if (!v.isDouble()) return 0;
+    const double d = v.toDouble();
+    if (!std::isfinite(d)) return 0;
+    if (d < 0.0) return 0;
+    if (d >= 9223372036854775808.0) return 0;
+    return static_cast<qint64>(d);
+}
+
 qint64 PlexBackend::jwtExpClaim(const QString &jwt) {
     QStringList parts = jwt.split('.');
     if (parts.size() < 2) return 0;
@@ -422,7 +439,7 @@ qint64 PlexBackend::jwtExpClaim(const QString &jwt) {
         parts[1].toLatin1(),
         QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
     QJsonObject obj = QJsonDocument::fromJson(payload).object();
-    return static_cast<qint64>(obj["exp"].toDouble());
+    return jwtExpToQint64(obj["exp"]);
 }
 
 QString PlexBackend::jwtUserIdClaim(const QString &jwt) {
@@ -570,7 +587,7 @@ void PlexBackend::checkAndRefreshOnStartup(std::function<void()> callback) {
     }
 
     // Check expiry
-    qint64 exp = static_cast<qint64>(auth["jwt_exp"].toDouble());
+    qint64 exp = jwtExpToQint64(auth["jwt_exp"]);
     if (exp == 0) exp = jwtExpClaim(token);
     qint64 now = QDateTime::currentSecsSinceEpoch();
 
@@ -594,7 +611,12 @@ void PlexBackend::checkAndRefreshOnStartup(std::function<void()> callback) {
         });
     };
 
-    if (exp == 0 || now >= exp - 86400) {
+    // PLEX-JWT-EXP-CAST-UB-01: both exp sources above go through
+    // jwtExpToQint64, so exp is bounded to [0, INT64_MAX]. Clamp the 24h
+    // horizon explicitly so the subtraction can never wrap even if a future
+    // source bypasses the helper.
+    const qint64 refreshAfter = exp > 86400 ? exp - 86400 : 0;
+    if (exp == 0 || now >= refreshAfter) {
         // Expired or within 24h — refresh proactively, then verify
         refreshJwt([proceed](bool) { proceed(); });
     } else {

@@ -403,7 +403,13 @@ private:
 
     // Plan D auth/device-flow state (tokens NEVER appear in telemetry/logs).
     QString m_accessToken, m_refreshToken;
-    qint64 m_accessExpiresEpoch = 0;   // epoch seconds; 0 = unknown
+    qint64 m_accessExpiresEpoch = 0;   // epoch seconds; 0 = unknown TTL
+    // Set when youtube_auth.json carried a PRESENT but corrupt `expires`
+    // (non-numeric, negative or out of range). The epoch is still normalized
+    // to the legacy 0/unknown, but credential decisions treat the value as
+    // unusable: signedIn()/check_signin() refuse it without a refresh token
+    // and ensureAuthLoaded() arms a swap when one is present.
+    bool   m_accessExpiresInvalid = false;
     bool   m_refreshInFlight = false;  // one token swap at a time (replay flags ride it)
     bool   mAuthLoaded = false;        // lazy one-time youtube_auth.json read
     bool   m_pairActive = false;       // a device-flow poll loop is running
