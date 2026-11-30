@@ -153,6 +153,12 @@ VirtualChannelsBackend::VirtualChannelsBackend(const QString &appRoot,
                 connect(m_plex, SIGNAL(audioStreamSet(QString)), this, SLOT(onPlexAudioStreamSet(QString)));
             if (mo->indexOfSignal("transcodeStopped(QString)") >= 0)
                 connect(m_plex, SIGNAL(transcodeStopped(QString)), this, SLOT(onPlexTranscodeStopped(QString)));
+            // Tagged answers are the only ones that may drive channel state.
+            // The legacy connect above stays for QML consumers; its slot is
+            // fail-closed.
+            if (mo->indexOfSignal("streamUrlReadyTagged(QString,QString,int,qulonglong)") >= 0)
+                connect(m_plex, SIGNAL(streamUrlReadyTagged(QString,QString,int,qulonglong)),
+                        this,   SLOT(onPlexStreamUrlReadyTagged(QString,QString,int,qulonglong)));
         } else {
             qWarning("[VirtualChannels] Plex backend has no streamUrlReady signal — Plex slots will not play");
             m_plex = nullptr;
@@ -211,6 +217,9 @@ VirtualChannelsBackend::VirtualChannelsBackend(const QString &appRoot,
             connect(b, SIGNAL(streamUrlReady(QString)), this, SLOT(onServerStreamUrlReady(QString)));
         else
             qWarning("[VirtualChannels] a media server backend has no streamUrlReady — its slots will not play");
+        if (b->metaObject()->indexOfSignal("streamUrlReadyTagged(QString,int,qulonglong)") >= 0)
+            connect(b, SIGNAL(streamUrlReadyTagged(QString,int,qulonglong)),
+                    this, SLOT(onServerStreamUrlReadyTagged(QString,int,qulonglong)));
         if (b->metaObject()->indexOfSignal("itemLoaded(QVariant)") >= 0)
             connect(b, SIGNAL(itemLoaded(QVariant)), this, SLOT(onServerItemLoaded(QVariant)));
     }
@@ -678,10 +687,20 @@ bool VirtualChannelsBackend::askServerForStream(const Slot &s) {
     }
 
     const QString mediaSourceId = s.partKey.isEmpty() ? s.ref : s.partKey;
-    const bool ok = QMetaObject::invokeMethod(
-        b, "get_playback_url",
-        Q_ARG(QString, s.ref), Q_ARG(QString, mediaSourceId),
-        Q_ARG(int, audio), Q_ARG(int, subtitle), Q_ARG(bool, false));
+    bool ok = false;
+    if (b->metaObject()->indexOfMethod(
+            "get_playback_url(QString,QString,int,int,bool,int,qulonglong)") >= 0) {
+        ok = QMetaObject::invokeMethod(
+            b, "get_playback_url",
+            Q_ARG(QString, s.ref), Q_ARG(QString, mediaSourceId),
+            Q_ARG(int, audio), Q_ARG(int, subtitle), Q_ARG(bool, false),
+            Q_ARG(int, m_activeFlow), Q_ARG(quint64, m_activeGeneration));
+    } else {
+        ok = QMetaObject::invokeMethod(
+            b, "get_playback_url",
+            Q_ARG(QString, s.ref), Q_ARG(QString, mediaSourceId),
+            Q_ARG(int, audio), Q_ARG(int, subtitle), Q_ARG(bool, false));
+    }
     // The wait began with the detail, where one was asked for; it is not
     // started over for the stream.
     if (ok && !m_urlTimer->isActive()) m_urlTimer->start();
@@ -721,13 +740,21 @@ void VirtualChannelsBackend::onServerItemLoaded(const QVariant &detail) {
 }
 
 void VirtualChannelsBackend::onServerStreamUrlReady(const QString &url) {
+    Q_UNUSED(url);
+    // Fail-closed: QML-driven requests use the legacy answer, but only VC's
+    // own tagged requests may change channel preview/tune state.
+}
+
+void VirtualChannelsBackend::onServerStreamUrlReadyTagged(const QString &url,
+                                                          int flow, quint64 generation) {
+    if (flow != m_activeFlow || generation != m_activeGeneration) return;
     if (m_previewChannel >= 0) {
         QString token;
         if (QObject *b = serverBackend(m_serverPendingSrc)) {
             if (b->metaObject()->indexOfMethod("get_access_token()") >= 0)
                 QMetaObject::invokeMethod(b, "get_access_token", Q_RETURN_ARG(QString, token));
         }
-        deliverPreviewUrl(url, token);
+        deliverPreviewUrl(url, token, flow);
         return;
     }
     if (!m_urlPending)
@@ -865,6 +892,13 @@ bool VirtualChannelsBackend::askPlexForStream(const QString &ratingKey,
         return sendTranscodeRequest(ratingKey, partKey, sessionId, offsetMs);
     }
 
+    if (m_plex->metaObject()->indexOfMethod(
+            "build_stream_url(QString,QString,QString,int,qulonglong)") >= 0) {
+        return QMetaObject::invokeMethod(
+            m_plex, "build_stream_url",
+            Q_ARG(QString, ratingKey), Q_ARG(QString, partKey), Q_ARG(QString, sessionId),
+            Q_ARG(int, m_activeFlow), Q_ARG(quint64, m_activeGeneration));
+    }
     return QMetaObject::invokeMethod(
         m_plex, "build_stream_url",
         Q_ARG(QString, ratingKey), Q_ARG(QString, partKey), Q_ARG(QString, sessionId));
@@ -993,6 +1027,8 @@ void VirtualChannelsBackend::preview_stream(int channelNumber) {
     m_previewPosition = sched.offsetInto(idx, t);
     m_urlPending      = true;
     m_urlDescriptor   = QVariantMap{};
+    m_activeFlow      = int(StreamFlow::Preview);
+    m_activeGeneration = ++m_generationCounter;
 
     const bool asked = (s.src == SlotSource::Plex)
                        ? requestPlexUrl(s, m_previewPosition, /*transcodeAllowed*/ true)
@@ -1199,7 +1235,11 @@ void VirtualChannelsBackend::pollPreviewFrames() {
     }
 }
 
-bool VirtualChannelsBackend::deliverPreviewUrl(const QString &url, const QString &token) {
+bool VirtualChannelsBackend::deliverPreviewUrl(const QString &url, const QString &token,
+                                               int flow) {
+    // Defense in depth: a tune-tagged (or untagged) reply can never be
+    // mistaken for a preview, even if the slot guard is bypassed.
+    if (flow != int(StreamFlow::Preview)) return false;
     if (m_previewChannel < 0) return false;
     const int ch = m_previewChannel;
     const bool transcoded = (m_serverPendingSrc == SlotSource::Plex && !m_plexTranscodeSession.isEmpty())
@@ -1373,6 +1413,17 @@ bool VirtualChannelsBackend::sendTranscodeRequest(const QString &ratingKey,
                                                  qint64 offsetMs) {
     // Named on the request as well as set on the part: an image subtitle is
     // drawn from the part alone, a text one only when the request names it.
+    if (m_plex->metaObject()->indexOfMethod(
+            "request_transcode(QString,QString,QString,QString,QString,int,int,qulonglong)") >= 0) {
+        return QMetaObject::invokeMethod(
+            m_plex, "request_transcode",
+            Q_ARG(QString, ratingKey), Q_ARG(QString, partKey),
+            Q_ARG(QString, sessionId), Q_ARG(QString, m_preferredAudioId),
+            Q_ARG(QString, m_preferredSubtitleId.isEmpty() ? QStringLiteral("0")
+                                                           : m_preferredSubtitleId),
+            Q_ARG(int, int(qBound<qint64>(0LL, offsetMs, qint64(INT_MAX)))),
+            Q_ARG(int, m_activeFlow), Q_ARG(quint64, m_activeGeneration));
+    }
     return QMetaObject::invokeMethod(
         m_plex, "request_transcode",
         Q_ARG(QString, ratingKey), Q_ARG(QString, partKey),
@@ -1491,6 +1542,11 @@ QVariantMap VirtualChannelsBackend::buildPlayDescriptor(int channelNumber,
         }
 
         if (isServerSource(s.src)) {
+            // Every request that arms m_urlPending stamps a fresh generation.
+            // The previous request's late reply carries the old one and is
+            // rejected before it can touch m_urlPending or m_urlDescriptor.
+            m_activeFlow       = int(StreamFlow::Tune);
+            m_activeGeneration = ++m_generationCounter;
             if (s.src == SlotSource::Plex
                     ? requestPlexUrl(s, d.offsetMs, /*transcodeAllowed*/ true)
                     : requestServerUrl(s, /*chooseTracks*/ true)) {
@@ -1539,7 +1595,15 @@ QVariantMap VirtualChannelsBackend::buildPlayDescriptor(int channelNumber,
 }
 
 void VirtualChannelsBackend::onPlexStreamUrlReady(const QString &url, const QString &plexToken) {
-    if (deliverPreviewUrl(url, plexToken)) return;
+    Q_UNUSED(url); Q_UNUSED(plexToken);
+    // Fail-closed: only tagged replies may drive channel preview/tune state.
+}
+
+void VirtualChannelsBackend::onPlexStreamUrlReadyTagged(const QString &url,
+                                                        const QString &plexToken,
+                                                        int flow, quint64 generation) {
+    if (flow != m_activeFlow || generation != m_activeGeneration) return;
+    if (deliverPreviewUrl(url, plexToken, flow)) return;
     if (!m_urlPending)
         return;
     m_urlPending = false;

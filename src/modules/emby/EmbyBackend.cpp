@@ -1254,8 +1254,15 @@ void EmbyBackend::load_series_next_up(const QString &seriesId) {
 // ---------------------------------------------------------------------------
 
 void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSourceId,
-                                       int audioStreamIndex, int subtitleStreamIndex,
-                                       bool forceTranscode) {
+                                   int audioStreamIndex, int subtitleStreamIndex,
+                                   bool forceTranscode) {
+    get_playback_url(itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex,
+                     forceTranscode, int(StreamFlow::None), 0);
+}
+
+void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSourceId,
+                                   int audioStreamIndex, int subtitleStreamIndex,
+                                   bool forceTranscode, int flow, quint64 generation) {
     if (!has_auth()) {
         emit errorOccurred("NOT AUTHENTICATED");
         return;
@@ -1414,7 +1421,7 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
     auto *reply = embyPost(url, QJsonDocument(body).toJson(QJsonDocument::Compact));
     // [dev] qDebug("[EmbyBackend] PlaybackInfo POST %s audio=%d sub=%d bitrate=%d",
     // [dev]        qPrintable(itemId), audioStreamIndex, subtitleStreamIndex, videoQualityBitrate());
-    connect(reply, &QNetworkReply::finished, this, [this, reply, itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex, directPlay]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex, directPlay, flow, generation]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             emit errorOccurred("PLAYBACK INFO FAILED: " + reply->errorString());
@@ -1485,7 +1492,8 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
                 }
                 m_forceSdrTranscodeCap = true;
                 get_playback_url(itemId, mediaSourceId, audioStreamIndex,
-                                 keptSubtitle, /*forceTranscode=*/true);
+                                 keptSubtitle, /*forceTranscode=*/true,
+                                 flow, generation);
                 return;
             }
         }
@@ -1515,7 +1523,8 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
             report_playback_start(itemId, mediaSourceId,
                                   audioStreamIndex >= 0 ? QString::number(audioStreamIndex) : QString(),
                                   subtitleStreamIndex >= 0 ? QString::number(subtitleStreamIndex) : QString());
-            emit streamUrlReady(directUrl);
+            if (flow == int(StreamFlow::None)) emit streamUrlReady(directUrl);
+            else emit streamUrlReadyTagged(directUrl, flow, generation);
             return;
         }
 
@@ -1598,7 +1607,8 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
         report_playback_start(itemId, mediaSourceId,
                               audioStreamIndex >= 0 ? QString::number(audioStreamIndex) : QString(),
                               subtitleStreamIndex >= 0 ? QString::number(subtitleStreamIndex) : QString());
-        emit streamUrlReady(fullUrl);
+        if (flow == int(StreamFlow::None)) emit streamUrlReady(fullUrl);
+        else emit streamUrlReadyTagged(fullUrl, flow, generation);
     });
 }
 

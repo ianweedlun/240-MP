@@ -95,6 +95,7 @@ public:
     Q_INVOKABLE void load_random_episode(const QString &) {}
 signals:
     void streamUrlReady(const QString &, const QString &);
+    void streamUrlReadyTagged(const QString &, const QString &, int, quint64);
     void nextEpisodeReady(const QVariant &);
     void errorOccurred(const QString &);
 };

@@ -17,6 +17,12 @@ public:
     explicit PlexBackend(const QString &appRoot, const QString &dataRoot, QObject *parent = nullptr);
     ~PlexBackend() override;
 
+    // Cookie carried on a stream-URL request and echoed on the tagged reply.
+    // 0 is an untagged legacy caller; 1 is a channel preview, 2 a tune. The
+    // values travel as a plain int in the signal, so keep them identical in
+    // every backend and in VirtualChannelsBackend.
+    enum class StreamFlow : int { None = 0, Preview = 1, Tune = 2 };
+
     // Test-only seams for PLEX-JWT-REFRESH-LATCH-01. The URL setter redirects
     // plex.tv auth traffic at a loopback fixture; the watchdog setter clamps
     // to [300, 60000] ms so a test can never disable the watchdog. Neither has
@@ -32,6 +38,12 @@ public:
     Q_INVOKABLE void     build_stream_url(const QString &ratingKey,
                                           const QString &partKey,
                                           const QString &sessionId);
+    // Tagged overload for the virtual-channels caller. The cookie is echoed
+    // on streamUrlReadyTagged; the legacy signal stays for QML consumers.
+    Q_INVOKABLE void     build_stream_url(const QString &ratingKey,
+                                          const QString &partKey,
+                                          const QString &sessionId,
+                                          int flow, quint64 generation);
     Q_INVOKABLE QString  video_quality() const;
     Q_INVOKABLE void     stop_transcode(const QString &sessionId);
     Q_INVOKABLE void     ping_transcode(const QString &sessionId);
@@ -122,6 +134,10 @@ public:
                                        const QString &sessionId,
                                        const QString &audioId, const QString &subtitleId,
                                        int offsetMs);
+    Q_INVOKABLE void request_transcode(const QString &ratingKey, const QString &partKey,
+                                       const QString &sessionId,
+                                       const QString &audioId, const QString &subtitleId,
+                                       int offsetMs, int flow, quint64 generation);
     Q_INVOKABLE void update_timeline(const QString &ratingKey, const QString &partKey,
                                      const QString &state, int timeMs, int durationMs);
     Q_INVOKABLE void set_audio_stream(const QString &streamId, const QString &partId);
@@ -176,6 +192,10 @@ signals:
     void itemLoaded(const QVariant &detail);
     void showYearReady(const QString &showRatingKey, int year);
     void streamUrlReady(const QString &url, const QString &plexToken);
+    // Same answer with the request cookie attached. VirtualChannelsBackend
+    // listens here so a reply from a cancelled preview cannot land in a tune.
+    void streamUrlReadyTagged(const QString &url, const QString &plexToken,
+                              int flow, quint64 generation);
     // The server has taken a subtitle selection for a part; a transcode asked
     // for before it lands burns what the part said before.
     void subtitleStreamSet(const QString &partId);
@@ -203,6 +223,10 @@ private:
     void startTranscode(const QString &ratingKey, const QString &partKey,
                         const QString &sessionId, const QString &audioId,
                         const QString &subtitleId, int offsetMs);
+    void startTranscode(const QString &ratingKey, const QString &partKey,
+                        const QString &sessionId, const QString &audioId,
+                        const QString &subtitleId, int offsetMs,
+                        int flow, quint64 generation);
     // Auth file I/O
     QJsonObject loadAuth() const;
     void saveAuth(const QJsonObject &auth) const;
