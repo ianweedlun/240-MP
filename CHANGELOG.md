@@ -4,6 +4,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Fixed — YouTube: live-stream master shaper emits a single presentation so mpv stops probing every variant (live-20261130)
+- Root cause: `ythls::filterMaster()` rewrote a live master down to every variant at or below the resolution cap and kept both detached `#EXT-X-MEDIA` audio groups. ffmpeg's HLS demuxer then serially fetched a segment from EACH kept variant at startup (measured 19.8 s to first frame on the Pi; reported ~22 s) and kept re-fetching all their live playlists every 2 s cycle, so each 2 s DVR segment took ~3.7 s and the buffer drained. The video itags (e.g. 231) are video-only mpegts and the audio itags (e.g. 234) are raw AAC, so dropping the audio groups entirely (as the first fix sketch proposed) would have produced silent video — the bound audio rendition must stay.
+- Fix: `filterMaster()` now emits exactly ONE variant — the highest RESOLUTION at or below the cap (tie: highest BANDWIDTH), falling back to the lowest known resolution, else lowest BANDWIDTH — and only that variant's bound AUDIO group. Against the live CDN this cut time-to-first-frame to ~4.6 s with A/V intact (single-variant control without audio: 2.4 s but `audio=eof`).
+- Tests: `yt-hls-select` rewritten to the single-presentation contract plus a new `highestResolutionWithinCapWins` tie-break; `yt-hls-scheme-guard` and `yt-live-hls-local` (real-mpv launch gate) both still pass unmodified.
+- Validation: local lab build + `yt-hls-select`, `yt-hls-scheme-guard`, `yt-live-hls-local`, and all `yt-resolver-contract-*` (8/8) CTest gates green.
+
 ### Fixed — Virtual channels: invalid persisted channel seeds no longer reach the schedule generator
 - Root cause: `regenerate()` cast a user-editable, restart-persistent `seed` from `channels.json` straight from `double` to `quint32`. Out-of-range values invoked float-to-int UB (1.7e308 became 0, -5 became 4294967291, 4294967296 became 0) and the wrong seed was written back and reused after restart.
 - Fix: `vchan::sanitizedSeed()` accepts only numeric JSON values that are finite, non-negative and within `quint32` range, falling back to the channel number otherwise. Missing keys and non-number values such as `"90000"` keep their legacy fallback. Fractional values still truncate, as before; that decision is documented at the cast.
