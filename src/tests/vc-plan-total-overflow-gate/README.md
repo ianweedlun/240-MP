@@ -52,18 +52,23 @@ The driver links the shipped product objects, so reverting a product hunk and
 rebuilding makes the corresponding arm fail. Confirmed locally:
 
 ```bash
-# Revert the accumulator fix -> DIRECT red/edge publish a negative total.
-git -C src/modules/virtual_channels checkout -p  # restore `int total = 0;` form
+# 1) Revert the accumulator hunk in ScheduleGenerator.cpp:totalMinutes() to
+#    `int total = 0;` with a bare `return total;` (no qint64, no saturation).
+# 2) Rebuild and run: DIRECT red/edge publish a negative total -> MUST fail.
 cmake --build build-test --target vc-plan-total-overflow-gate-tests -j4
 ctest --test-dir build-test -R vc-plan-total-overflow-gate   # MUST fail
 git checkout -- src/modules/virtual_channels/ScheduleGenerator.cpp
 
-# Revert the read-time clamp -> PERSISTED publishes INT_MAX, not 4320.
-# restore `block.minutes = bo.value("minutes").toInt(0);`
+# 3) Revert the read-time clamp hunk in VirtualChannelsBackend.cpp:readPlans()
+#    to `block.minutes = bo.value("minutes").toInt(0);`.
+# 4) Rebuild and run: PERSISTED publishes INT_MAX, not 4320/2881 -> MUST fail.
 cmake --build build-test --target vc-plan-total-overflow-gate-tests -j4
 ctest --test-dir build-test -R vc-plan-total-overflow-gate   # MUST fail
 git checkout -- src/modules/virtual_channels/VirtualChannelsBackend.cpp
 ```
+
+Observed on this tree: accumulator reverted -> 8 failed checks; clamp reverted
+-> 6 failed checks; both restored -> 1/1 passed.
 
 The wider UBSan proof (four compiled arms, signed-overflow handler count,
 sabotage arm) stays in the scratch lab gate; this checked-in test is the
