@@ -4,6 +4,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Fixed — Virtual channels: a cancelled preview reply can no longer become a tune (VC-PREVIEW-TUNE-URL-CROSSWALK-01)
+- Root cause: `VirtualChannelsBackend` listened to the plain `streamUrlReady` from Plex/Jellyfin/Emby. Every preview and tune request used the same untagged signal, so a slow preview reply released after the preview was cancelled landed in the next tune's `m_urlPending`/`m_urlDescriptor` — the guide tuned the stale preview slot and URL with no way to tell the two requests apart.
+- Fix: additive tagged request overloads and `streamUrlReadyTagged(url, token, flow, generation)` in the three media-server backends. The channels backend stamps `Preview`(1)/`Tune`(2) plus a bumping generation on every preview/tune request and rejects replies whose cookie is stale before touching channel state; the legacy slots fail closed and `deliverPreviewUrl()` accepts only preview-tagged replies. QML consumers keep the original signals and arity.
+- Gates: checked-in two-sided `vchan-crosswalk-*` CTest (6 controls, 4 GREEN discriminators, 2 RED arms driven against a dedicated pre-fix worktree via `VCHAN_CROSSWALK_SOURCE_ROOT`). GREEN: 6/6 controls and 4/4 discriminators, including generation advance and legacy-no-tag fail-closed. RED: the pre-fix backend fails both crosswalk cases (`afterA=1`, stale preview URL) and the same oracle passes with `--expect-red`, proving discrimination. Full offscreen ctest 122/122 after rebuilding every target.
+- Validation: logic-only fix with no new user-facing control; deployment/CRT follows the normal bundled promotion wave.
+
 ### Fixed — Weather: NWS requests no longer stall forever with no terminal event (WEATHER-NWS-TIMEOUT-01)
 - Root cause: `nwsRequest()` set no `setTransferTimeout()`. A server that accepted the connection but never answered left the points, station-list and observation requests without a `finished` or `errorOccurred` event; the module stayed on model-only data with no error surfaced to the caller.
 - Fix: a 5000 ms idle-reset transfer timeout in `nwsRequest()` — the same house value as `embyRequest()` and Jellyfin's request helper — plus an explicit `TimeoutError` leg at all three call sites that emits `fetchError()` and terminates through the existing completion path, leaving retry open. The `:1157` "no NWS coverage" 404 branch is byte-identical and remains a non-error path.
