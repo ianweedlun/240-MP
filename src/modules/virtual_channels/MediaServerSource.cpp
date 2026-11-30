@@ -5,6 +5,7 @@
 #include <QTimer>
 #include <QVariantMap>
 #include <algorithm>
+#include <cmath>                       // std::isfinite
 
 namespace vchan {
 
@@ -17,6 +18,10 @@ const QLatin1String kEpisode("Episode");
 const QLatin1String kMovie("Movie");
 const QLatin1String kSeries("Series");
 const QLatin1String kBoxSet("BoxSet");
+
+// < 2^53 (every integer millisecond stays exact), far inside qint64;
+// bounds the double-to-qint64 conversion below.
+static constexpr double kMaxDurationMs = 9.0e15;
 
 bool listContainsCI(const QStringList &haystack, const QString &needle) {
     for (const QString &h : haystack)
@@ -253,7 +258,16 @@ void MediaServerSource::fail(const QString &reason) {
 bool MediaServerSource::itemToMedia(const QVariantMap &m, SlotSource src, MediaItem *out) {
     if (!out) return false;
     const QString id = m.value(QStringLiteral("itemId")).toString();
-    const qint64 dur = static_cast<qint64>(m.value(QStringLiteral("duration")).toDouble());
+
+    // Plex emits int, Jellyfin/Emby double, some clients a numeric string.
+    // toDouble(&ok) handles all three; ok=false rejects non-numeric text.
+    const QVariant durV = m.value(QStringLiteral("duration"));
+    bool durOk = false;
+    const double durD = durV.toDouble(&durOk);
+    if (!durOk || !std::isfinite(durD) || durD <= 0.0 || durD > kMaxDurationMs) return false;
+    const qint64 dur = static_cast<qint64>(durD); // durD finite and in (0, 9e15] here
+
+    // Keep: 0 < durD < 1 passes the range check but truncates to 0.
     if (id.isEmpty() || dur <= 0) return false;
 
     out->src   = src;

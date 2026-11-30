@@ -378,7 +378,23 @@ bool setUiValue(const QString &mpvConfPath, const QString &key, const QString &u
     if (target >= 0) {
         QStringList edited = lines;
         edited[target] = newLine;
+        // parseConf() applies the main file top-down and follows its
+        // includes, so a later include can re-assign this option and win.
+        // Mirror parseConf()'s include detection and re-assert the managed
+        // value after the last include; without one, keep the in-place edit.
+        bool shadowedByInclude = false;
+        for (int i = target + 1; i < edited.size(); ++i) {
+            if (edited.at(i).trimmed().startsWith(QStringLiteral("include"))) {
+                shadowedByInclude = true;
+                break;
+            }
+        }
         content = edited.join(('\n')).toUtf8();
+        if (shadowedByInclude) {
+            if (!content.isEmpty() && !content.endsWith('\n'))
+                content += QByteArrayLiteral("\n");
+            content += (newLine + QStringLiteral("\n")).toUtf8();
+        }
     } else {
         if (!content.isEmpty() && !content.endsWith('\n'))
             content += QByteArrayLiteral("\n");

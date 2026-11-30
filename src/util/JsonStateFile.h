@@ -72,6 +72,14 @@ inline QString quarantinePathFor(const QString &path)
     return path + QStringLiteral(".corrupt");
 }
 
+// Bound every step of a corrupt local state file's handling — read, JSON
+// parse, quarantine copy and scalar recovery — so one oversized file cannot
+// cost an unbounded read plus a full-text UTF-16 scan on the GUI thread. An
+// oversize file is classified as a ParseError; only its bounded prefix is
+// parsed, preserved and scanned.
+inline constexpr qint64 READ_BUDGET = 64 * 1024;
+inline const QByteArray TRUNCATION_MARKER = QByteArrayLiteral("\n[TRUNCATED-BY-READ-BUDGET]");
+
 // Qt's QFileDevice::Permission values are not POSIX octal bits, and the owner
 // bits are reported under both Owner and User aliases. Map to canonical bits
 // before comparing a committed file's mode with what we asked for.
@@ -109,10 +117,16 @@ inline QFileDevice::Permissions ownerOnlyPermissions(const QString &path)
 // Preserve corrupt bytes before any rewrite. The primary quarantine is
 // <path>.corrupt; if one already exists it is left intact and the new bytes
 // get a timestamped sibling, so an earlier incident is never overwritten.
-inline QString quarantineRaw(const QString &path, const QByteArray &raw)
+//
+// `truncated` marks an oversize source. Such a file is never renamed whole —
+// that would leave the full-size bytes on disk — so it always takes the
+// bounded copy path below and carries an explicit truncation marker. Small
+// corrupt files keep the original first-incident rename with no byte copy.
+inline QString quarantineRaw(const QString &path, const QByteArray &raw,
+                             bool truncated = false)
 {
     const QString primary = quarantinePathFor(path);
-    if (!QFileInfo::exists(primary) && QFile::rename(path, primary))
+    if (!truncated && !QFileInfo::exists(primary) && QFile::rename(path, primary))
         return primary; // rename keeps the bytes and their original mode
 
     QString target = primary;
@@ -120,11 +134,14 @@ inline QString quarantineRaw(const QString &path, const QByteArray &raw)
         target = primary + QLatin1Char('.') +
                  QDateTime::currentDateTimeUtc().toString(QStringLiteral("yyyyMMddTHHmmsszzz"));
     }
+    QByteArray payload = raw.left(READ_BUDGET);
+    if (truncated)
+        payload += TRUNCATION_MARKER;
     QSaveFile out(target);
     if (!out.open(QIODevice::WriteOnly))
         return {};
     if (!out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
-        out.write(raw) != raw.size() || !out.commit())
+        out.write(payload) != payload.size() || !out.commit())
         return {};
     QFile::remove(path); // quarantine is durable; drop the corrupt live file
     return target;
@@ -132,6 +149,9 @@ inline QString quarantineRaw(const QString &path, const QByteArray &raw)
 
 // Load one JSON object state file. ParseError and NotObject quarantine the
 // raw bytes before returning, so callers cannot accidentally rewrite first.
+// The read is capped at READ_BUDGET: a file larger than that is a ParseError
+// before any JSON parse or recovery scan, and only its bounded prefix is
+// preserved in quarantine.
 inline LoadResult load(const QString &path)
 {
     LoadResult result;
@@ -145,7 +165,9 @@ inline LoadResult load(const QString &path)
         result.errorString = file.errorString();
         return result;
     }
-    result.raw = file.readAll();
+    const qint64 actualSize = file.size();
+    const bool oversize = actualSize > READ_BUDGET;
+    result.raw = file.read(READ_BUDGET); // bounded read: never readAll on a state file
     const QFileDevice::FileError readError = file.error();
     file.close();
     if (readError != QFileDevice::NoError) {
@@ -157,10 +179,12 @@ inline LoadResult load(const QString &path)
 
     QJsonParseError parseError;
     const QJsonDocument doc = QJsonDocument::fromJson(result.raw, &parseError);
-    if (parseError.error != QJsonParseError::NoError) {
+    if (oversize || parseError.error != QJsonParseError::NoError) {
         result.status = Status::ParseError;
-        result.errorString = parseError.errorString();
-        result.quarantinePath = quarantineRaw(path, result.raw);
+        result.errorString = oversize
+            ? QStringLiteral("state file exceeds read budget")
+            : parseError.errorString();
+        result.quarantinePath = quarantineRaw(path, result.raw, oversize);
         return result;
     }
     if (!doc.isObject()) {
@@ -241,9 +265,12 @@ inline SaveResult save(const QString &path, const QJsonObject &object,
 // Best-effort scalar recovery from quarantined (possibly truncated) bytes, so
 // a caller can keep a device id instead of minting a new identity. Handles
 // unescaped string values only — the common UUID/token shape, not JSON blobs.
+// The scan is bounded to READ_BUDGET: recovery never converts more bytes than
+// the reader itself accepted.
 inline QString recoverStringField(const QByteArray &raw, const QString &key)
 {
-    const QString text = QString::fromUtf8(raw);
+    const QByteArray bounded = raw.left(READ_BUDGET);
+    const QString text = QString::fromUtf8(bounded);
     const QRegularExpression pattern(
         QStringLiteral("\"%1\"\\s*:\\s*\"([^\"\\\\]*)\"").arg(QRegularExpression::escape(key)));
     const QRegularExpressionMatch match = pattern.match(text);
