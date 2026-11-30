@@ -39,6 +39,11 @@ public:
                                     QObject *parent = nullptr);
     ~VirtualChannelsBackend() override;
 
+    // Request cookie echoed by Plex/Jellyfin/Emby on their tagged stream-URL
+    // signal. 0 = untagged legacy, 1 = channel preview, 2 = channel tune.
+    // Keep values in sync with the three backends (they travel as a plain int).
+    enum class StreamFlow : int { None = 0, Preview = 1, Tune = 2 };
+
     Q_INVOKABLE QVariantList get_channels();
 
     Q_INVOKABLE int current_slot(int channelNumber);
@@ -370,8 +375,13 @@ public slots:
     void onSettingChanged(const QString &moduleId, const QString &key, const QVariant &value);
 
 private slots:
+    // Legacy slots stay for QML-driven requests. They are fail-closed: only
+    // a tagged reply may mutate channel preview/tune state.
     void onPlexStreamUrlReady(const QString &url, const QString &plexToken);
     void onServerStreamUrlReady(const QString &url);
+    void onPlexStreamUrlReadyTagged(const QString &url, const QString &plexToken,
+                                    int flow, quint64 generation);
+    void onServerStreamUrlReadyTagged(const QString &url, int flow, quint64 generation);
     void onServerItemLoaded(const QVariant &detail);
     void onPlexItemLoaded(const QVariant &detail);
     void onPlexLibrariesLoaded(const QVariant &libraries);
@@ -434,6 +444,12 @@ private:
     QTimer *m_urlTimer = nullptr;
     bool    m_urlPending = false;
     QVariantMap m_urlDescriptor;
+    // The active stream-URL request's cookie. Bumped on every new preview or
+    // tune request so a late reply from a cancelled one is rejected before it
+    // can clear m_urlPending or overwrite m_urlDescriptor.
+    int      m_activeFlow = 0;
+    quint64  m_activeGeneration = 0;
+    quint64  m_generationCounter = 0;
     QString m_plexAwaitingDetailFor;
 
     enum class PlexStage { Idle, Libraries, Shows, Seasons, Episodes,
@@ -677,7 +693,7 @@ private:
                              const QVariantList &subtitles, const QString &partAudio,
                              const QString &partSubtitle);
     void    describeTracks(QVariantMap &m, bool transcoded) const;
-    bool    deliverPreviewUrl(const QString &url, const QString &token = QString());
+    bool    deliverPreviewUrl(const QString &url, const QString &token, int flow);
     int     m_previewChannel  = -1;
     int     m_previewSlot     = -1;
     qint64  m_previewPosition = 0;
