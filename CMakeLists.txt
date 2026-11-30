@@ -2042,6 +2042,49 @@ if(BUILD_TESTS)
         TIMEOUT 120
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
+    # VC-PLAN-TOTAL-OVERFLOW-01 two-sided gate. Links the SHIPPED vchan product
+    # objects (readPlans, DayPlan::totalMinutes, channel_plans) rather than a
+    # paraphrase: reverting either hardening hunk flips a check. DIRECT hands
+    # oversized blocks straight to DayPlan (accumulator); PERSISTED feeds an
+    # oversized channel.json through readPlans() and asserts the published
+    # plan["totalMinutes"] from a real channel_plans() call (read-time clamp).
+    # See src/tests/vc-plan-total-overflow-gate/README.md.
+    set(VCGATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc-plan-total-overflow-gate)
+    set(VCGATE_PRODUCT_SOURCES
+        src/modules/virtual_channels/ChannelSchedule.cpp
+        src/modules/virtual_channels/PathGuard.cpp
+        src/modules/virtual_channels/ChannelTuner.cpp
+        src/modules/virtual_channels/TrackChoice.cpp
+        src/modules/virtual_channels/ScheduleGenerator.cpp
+        src/modules/virtual_channels/DurationProbe.cpp
+        src/modules/virtual_channels/MediaServerSource.cpp
+        src/modules/virtual_channels/SubjectEngine.cpp
+        src/modules/virtual_channels/Catalog.cpp
+        src/modules/virtual_channels/TVDBAuth.cpp
+        src/modules/virtual_channels/TVDBNetworkResolver.cpp
+        src/modules/virtual_channels/LocalLibrary.cpp
+        src/modules/virtual_channels/VirtualChannelsBackend.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
+        src/util/ConfigFile.cpp
+        src/modules/virtual_channels/LibraryDb.cpp)
+    add_executable(vc-plan-total-overflow-gate-tests
+        ${VCGATE_DIR}/driver.cpp ${VCGATE_PRODUCT_SOURCES})
+    set_target_properties(vc-plan-total-overflow-gate-tests PROPERTIES AUTOMOC ON)
+    target_include_directories(vc-plan-total-overflow-gate-tests PRIVATE
+        src src/modules/virtual_channels ${Libdrm_INCLUDE_DIRS})
+    target_link_libraries(vc-plan-total-overflow-gate-tests PRIVATE Qt6::Core Qt6::Network)
+    if(Qt6Sql_FOUND)
+        target_link_libraries(vc-plan-total-overflow-gate-tests PRIVATE Qt6::Sql)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vc-plan-total-overflow-gate-tests PRIVATE -Wall -Wextra)
+    endif()
+    if(NOT APPLE)
+        target_link_libraries(vc-plan-total-overflow-gate-tests PRIVATE ${Libdrm_LIBRARIES})
+    endif()
+    add_test(NAME vc-plan-total-overflow-gate COMMAND vc-plan-total-overflow-gate-tests)
+    set_tests_properties(vc-plan-total-overflow-gate PROPERTIES TIMEOUT 120)
+
     # YT-RSS-FEED-UNBOUNDED-01 two-sided gate. RED compiles a sha256-pinned
     # verbatim pre-fix parseRssFeed; GREEN compiles the helpers extracted at
     # build time from the SHIPPED YouTubeBackend.cpp, so removing the entry cap

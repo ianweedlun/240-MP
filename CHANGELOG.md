@@ -4,6 +4,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Added — Test: checked-in two-sided CTest gate for oversized plan totals (VC-PLAN-TOTAL-OVERFLOW-01)
+- Added `vc-plan-total-overflow-gate`, registered under `BUILD_TESTS` so both CI lanes run it with no extra flag. The driver links the shipped virtual-channels product objects rather than a paraphrase, and asserts the published `plan["totalMinutes"]` field.
+- DIRECT arm hands oversized blocks straight to `DayPlan::totalMinutes()`: `715827883 x3` and `1073741823+1073741824+1` saturate to INT_MAX, stay valid and never publish negative. PERSISTED arm writes a hand-edited channel JSON with the same values through `readPlans()` and `channel_plans()`, asserting the `[1,1440]` read-time clamp (4320 and 2881 respectively, both valid). Healthy controls, invalid blocks and the empty plan are covered on both arms.
+- Verified by reverting each product hunk locally: dropping the accumulator guard fails 8 checks, dropping the read-time clamp fails 6 checks; restoring both gives 1/1 passing.
+
 ### Fixed — Virtual channels: oversized plan blocks no longer wrap the published day total negative (VC-PLAN-TOTAL-OVERFLOW-01, accumulator)
 - Root cause: `DayPlan::totalMinutes()` summed block minutes into a plain `int`. Three 715827883-minute blocks wrapped to -2147483647, so `DayPlan::isValid()` dropped the populated plan and `VirtualChannelsBackend::channel_plans()` published the negative total to the QML plan screen. UBSan aborts on the signed overflow.
 - Fix: the accumulator is now `qint64` and the result saturates at `std::numeric_limits<int>::max()` before the cast back to `int`, with a negative guard so the published value can never be negative. The `int totalMinutes() const` signature, both `isValid()` contracts, and every caller are unchanged.
