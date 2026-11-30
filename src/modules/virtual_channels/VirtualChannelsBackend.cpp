@@ -19,6 +19,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QLocalSocket>
 #include <QMetaObject>
 #include <QProcess>
@@ -35,6 +36,26 @@
 #include <limits>
 
 using namespace vchan;
+
+namespace vchan {
+
+quint32 sanitizedSeed(const QJsonValue &value, quint32 fallback)
+{
+    if (!value.isDouble())
+        return fallback;
+
+    const double seed = value.toDouble();
+    if (!std::isfinite(seed) || seed < 0.0
+        || seed > static_cast<double>(std::numeric_limits<quint32>::max()))
+        return fallback;
+
+    // Fractional seeds keep the old truncate-to-integer behaviour. An in-range
+    // double converts without float-cast UB, and rejecting a channel's saved
+    // 3.9 would change its schedule instead of just making it safe.
+    return static_cast<quint32>(seed);
+}
+
+} // namespace vchan
 
 namespace {
 
@@ -2302,7 +2323,8 @@ void VirtualChannelsBackend::regenerate(int channelNumber) {
     ChannelDef def;
     def.number       = channelNumber;
     def.name         = o.value(QLatin1String("name")).toString();
-    def.seed         = static_cast<quint32>(o.value(QLatin1String("seed")).toDouble(channelNumber));
+    def.seed         = sanitizedSeed(o.value(QLatin1String("seed")),
+                                      static_cast<quint32>(channelNumber));
     def.horizonHours = double(schedule_days()) * 24.0;
     def.order        = orderingFromString(o.value(QLatin1String("order")).toString());
     def.rotation     = rotationAt(channelNumber, nowMs());

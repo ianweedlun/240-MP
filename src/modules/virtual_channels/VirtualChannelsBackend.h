@@ -3,6 +3,7 @@
 #include <optional>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonValue>
 #include <QPair>
 #include <QSet>
 #include <QObject>
@@ -26,6 +27,10 @@ class QTimer;
 
 namespace vchan {
 class TVDBNetworkResolver; // forward: used as a pointer member only
+
+// Persisted seeds are user-editable JSON numbers. Validate before casting so
+// out-of-range or non-finite values cannot reach the schedule generator.
+quint32 sanitizedSeed(const QJsonValue &value, quint32 fallback);
 } // namespace vchan
 
 class VirtualChannelsBackend : public QObject {

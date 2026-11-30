@@ -4,6 +4,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Fixed — Virtual channels: invalid persisted channel seeds no longer reach the schedule generator
+- Root cause: `regenerate()` cast a user-editable, restart-persistent `seed` from `channels.json` straight from `double` to `quint32`. Out-of-range values invoked float-to-int UB (1.7e308 became 0, -5 became 4294967291, 4294967296 became 0) and the wrong seed was written back and reused after restart.
+- Fix: `vchan::sanitizedSeed()` accepts only numeric JSON values that are finite, non-negative and within `quint32` range, falling back to the channel number otherwise. Missing keys and non-number values such as `"90000"` keep their legacy fallback. Fractional values still truncate, as before; that decision is documented at the cast.
+- Validation: full build and CTest green; a gate compiled from the shipped helper text passes 38/38 checks on plain and `-fsanitize=float-cast-overflow,undefined -fno-sanitize-recover=all` builds, including the persisted write-back/reload round-trip, while the pinned pre-fix cast still aborts under UBSan.
+
 ### Added — Test: checked-in two-sided CTest gate for oversized plan totals (VC-PLAN-TOTAL-OVERFLOW-01)
 - Added `vc-plan-total-overflow-gate`, registered under `BUILD_TESTS` so both CI lanes run it with no extra flag. The driver links the shipped virtual-channels product objects rather than a paraphrase, and asserts the published `plan["totalMinutes"]` field.
 - DIRECT arm hands oversized blocks straight to `DayPlan::totalMinutes()`: `715827883 x3` and `1073741823+1073741824+1` saturate to INT_MAX, stay valid and never publish negative. PERSISTED arm writes a hand-edited channel JSON with the same values through `readPlans()` and `channel_plans()`, asserting the `[1,1440]` read-time clamp (4320 and 2881 respectively, both valid). Healthy controls, invalid blocks and the empty plan are covered on both arms.
