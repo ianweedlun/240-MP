@@ -176,6 +176,10 @@ QVariantMap parseObservation(const QJsonObject &props) {
 QNetworkRequest nwsRequest(const QUrl &url) {
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(kNwsUserAgent));
+    // Same idle-reset budget as embyRequest()/jellyfin's request helper: a
+    // server that accepts the connection but never answers must not leave the
+    // weather view waiting for a terminal event forever.
+    req.setTransferTimeout(5000);
     return req;
 }
 
@@ -1157,6 +1161,13 @@ void WeatherBackend::resolveStationsFor(double lat, double lon,
     QNetworkReply *reply = m_nam->get(nwsRequest(url));
     connect(reply, &QNetworkReply::finished, this, [this, reply, lat, lon, done]() {
         reply->deleteLater();
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            qWarning("[Weather] NWS points request timed out for %.4f,%.4f: %s",
+                     lat, lon, qPrintable(reply->errorString()));
+            emit fetchError(reply->errorString());
+            done({});
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             // Expected for anywhere the NWS doesn't cover — a 404 here is the
             // normal non-US path, not a problem worth warning about.
@@ -1171,8 +1182,15 @@ void WeatherBackend::resolveStationsFor(double lat, double lon,
         if (stationsUrl.isEmpty()) { done({}); return; }
 
         QNetworkReply *sr = m_nam->get(nwsRequest(QUrl(stationsUrl)));
-        connect(sr, &QNetworkReply::finished, this, [sr, lat, lon, done]() {
+        connect(sr, &QNetworkReply::finished, this, [this, sr, lat, lon, done]() {
             sr->deleteLater();
+            if (sr->error() == QNetworkReply::TimeoutError) {
+                qWarning("[Weather] station list request timed out for %.4f,%.4f: %s",
+                         lat, lon, qPrintable(sr->errorString()));
+                emit fetchError(sr->errorString());
+                done({});
+                return;
+            }
             if (sr->error() != QNetworkReply::NoError) {
                 qWarning("[Weather] station list failed: %s", qPrintable(sr->errorString()));
                 done({});
@@ -1226,6 +1244,14 @@ void WeatherBackend::fetchObservationChain(
             qInfo("[Weather] %s at %s — trying next station", why, qPrintable(station));
             fetchObservationChain(stations, index + 1, done);
         };
+
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            qWarning("[Weather] observation at %s timed out: %s",
+                     qPrintable(station), qPrintable(reply->errorString()));
+            emit fetchError(reply->errorString());
+            next("observation timeout");
+            return;
+        }
 
         if (reply->error() != QNetworkReply::NoError) { next("observation failed"); return; }
 
