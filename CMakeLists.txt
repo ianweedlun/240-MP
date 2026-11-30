@@ -1602,6 +1602,59 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME emby-auth-state COMMAND emby-auth-state-tests)
 
+    # EMBY-SIGNIN-TIMEOUT-01 two-sided gate (t_f4d74ceb). RED compiles the
+    # sha256-pinned verbatim pre-fix request+handler slice at 7703a5e; GREEN
+    # compiles the same blocks extracted from the shipped EmbyBackend.cpp.
+    # Same driver, real QNetworkAccessManager, real loopback HTTP peer.
+    option(EMBY_GATE_GREEN_PRE
+        "Compile the Emby timeout gate GREEN arm from the pinned pre-fix fixture (control only)" OFF)
+    set(EMBY_GATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/emby/tests/emby_transfer_timeout_gate)
+    set(EMBY_GATE_PRODUCT ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/emby/EmbyBackend.cpp)
+    set(EMBY_GATE_GEN ${CMAKE_CURRENT_BINARY_DIR}/emby-transfer-timeout-gate/green)
+    file(MAKE_DIRECTORY ${EMBY_GATE_GEN})
+    add_custom_command(
+        OUTPUT ${EMBY_GATE_GEN}/emby_ops.h
+        COMMAND ${Python3_EXECUTABLE} ${EMBY_GATE_DIR}/extract_emby_ops.py
+                --source ${EMBY_GATE_PRODUCT} --out ${EMBY_GATE_GEN}/emby_ops.h
+        DEPENDS ${EMBY_GATE_DIR}/extract_emby_ops.py ${EMBY_GATE_PRODUCT}
+        COMMENT "Extract shipped Emby sign-in blocks for EMBY-SIGNIN-TIMEOUT-01 GREEN arm"
+        VERBATIM)
+    add_custom_target(emby_transfer_green_header DEPENDS ${EMBY_GATE_GEN}/emby_ops.h)
+
+    add_executable(emby-transfer-timeout-gate-red ${EMBY_GATE_DIR}/driver.cpp)
+    target_include_directories(emby-transfer-timeout-gate-red PRIVATE ${EMBY_GATE_DIR}/red)
+    target_link_libraries(emby-transfer-timeout-gate-red PRIVATE Qt6::Core Qt6::Network)
+    if(NOT MSVC)
+        target_compile_options(emby-transfer-timeout-gate-red PRIVATE -Wall -Wextra)
+    endif()
+
+    add_executable(emby-transfer-timeout-gate-green ${EMBY_GATE_DIR}/driver.cpp)
+    add_dependencies(emby-transfer-timeout-gate-green emby_transfer_green_header)
+    if(EMBY_GATE_GREEN_PRE)
+        # Control builds only: GREEN becomes the pinned pre-fix text, so the
+        # default 'fixed' expectation must fail and --expect defect must pass.
+        target_include_directories(emby-transfer-timeout-gate-green PRIVATE ${EMBY_GATE_DIR}/red)
+    else()
+        target_include_directories(emby-transfer-timeout-gate-green PRIVATE ${EMBY_GATE_GEN})
+    endif()
+    target_link_libraries(emby-transfer-timeout-gate-green PRIVATE Qt6::Core Qt6::Network)
+    if(NOT MSVC)
+        target_compile_options(emby-transfer-timeout-gate-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME emby-transfer-timeout-gate
+        COMMAND ${Python3_EXECUTABLE} ${EMBY_GATE_DIR}/run_gate.py
+            --red-driver $<TARGET_FILE:emby-transfer-timeout-gate-red>
+            --green-driver $<TARGET_FILE:emby-transfer-timeout-gate-green>
+            --red-fixture ${EMBY_GATE_DIR}/red/emby_ops.h
+            --green-source ${EMBY_GATE_GEN}/emby_ops.h
+            --product-source ${EMBY_GATE_PRODUCT}
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/emby-transfer-timeout-gate-evidence)
+    set_tests_properties(emby-transfer-timeout-gate PROPERTIES
+        TIMEOUT 300
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Two-sided regression for MEDIA-AUTH-CLOBBER-01. The legacy arm drives a
     # known-bad truncate-in-place/empty-parse fixture and proves the contract
     # checker sees the shipped clobber; the fixed arm drives the real backends
