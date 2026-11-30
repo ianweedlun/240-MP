@@ -2018,4 +2018,15 @@ if(BUILD_YT_AUTH_EXPIRES_PRODUCT_GATE)
     add_subdirectory(src/modules/youtube/tests/auth_expires_cast_gate)
 endif()
 
+# WEATHER-NET-QROUND-UB-01: two-sided gate for guarded qRound on network
+# weather JSON values (Open-Meteo current + NWS observation overlay) and the
+# 16-point compass helper. RED compiles three sha256-pinned verbatim pre-fix
+# blocks, GREEN compiles the real WeatherCodes.h guard helpers. Independent
+# opt-in, off in normal builds.
+option(BUILD_WEATHER_QROUND_GATE "Build the weather network qRound two-sided gate" OFF)
+if(BUILD_WEATHER_QROUND_GATE)
+    enable_testing()
+    add_subdirectory(src/modules/weather/tests/weather_qround_gate)
+endif()
+
 include(CPack)

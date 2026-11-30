@@ -12,9 +12,71 @@
 #include <QString>
 #include <QStringList>
 #include <QDateTime>
+#include <QLatin1String>
+#include <QMetaType>
 #include <QtMath>
+#include <cmath>
 
 namespace wxcodes {
+
+// WEATHER-NET-QROUND-UB-01: every numeric field below comes from a network
+// JSON payload. A malformed upstream value such as 1.7e308 is still a finite
+// double, so `toDouble()` happily returns it and `qRound()` then invokes
+// float-to-integer UB (assert abort on debug builds, INT_MIN or a plausible
+// but wrong compass point on release). All of these helpers normalize a
+// rejected value to 0, preserving the long-standing "missing key -> 0"
+// behaviour of QJsonValue::Undefined::toDouble().
+inline double netNumber(const QVariant &v)
+{
+    if (!v.isValid()) return 0.0;
+    // Qt 6.11 removed QVariant::isDouble(); typeId() is the exact check.
+    if (v.typeId() == QMetaType::Double) return v.toDouble();
+    if (v.canConvert<double>()) return v.toDouble();
+    return 0.0;
+}
+
+inline double netNumber(const QVariantMap &m, QLatin1String key)
+{
+    return netNumber(m.value(key));
+}
+
+// The Open-Meteo current/current-in-arrays payloads are QJsonObjects, not
+// QVariantMaps. QJsonValue::toDouble() already returns 0 for a missing key or
+// a non-numeric value, so route through the same finite/clamp path without
+// changing that legacy behaviour.
+inline double netNumber(const QJsonValue &v)
+{
+    if (!v.isDouble()) return 0.0;
+    return v.toDouble();
+}
+
+inline int boundedRound(double v, double lo, double hi);
+
+inline double netNumber(const QJsonObject &o, QLatin1String key)
+{
+    return netNumber(o.value(QString(key)));
+}
+
+inline int netRound(const QJsonObject &o, QLatin1String key, double lo, double hi)
+{
+    return boundedRound(netNumber(o, key), lo, hi);
+}
+
+// Clamp into a display-sane domain before the cast. Non-finite input (which
+// Qt's JSON parser rejects outright, but a hand-built QVariant can carry)
+// normalizes to the lower bound rather than reaching qRound().
+inline int boundedRound(double v, double lo, double hi)
+{
+    if (!std::isfinite(v)) return int(lo);
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return qRound(v);
+}
+
+inline int netRound(const QVariantMap &m, QLatin1String key, double lo, double hi)
+{
+    return boundedRound(netNumber(m, key), lo, hi);
+}
 
 // Private extension to WMO 4677, which has no code for a broken deck: it offers
 // four sky states (0–3) where METAR reports five. Codes at 100+ are ours, are
@@ -246,14 +308,19 @@ static inline int codeForPresentWeather(const QJsonArray &pw, double visMetres, 
     return best;
 }
 
-// 16-point compass, matching how the original displayed wind.
+// 16-point compass, matching how the original displayed wind. WEATHER-NET-
+// QROUND-UB-01: wrap before dividing so a huge bearing can never reach the
+// float-to-integer cast; non-finite input reads as north. Finite values keep
+// the exact previous mapping (including negative bearings via modular wrap).
 static inline QString cardinal(double degrees) {
     static const char *points[] = {
         "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
         "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"
     };
-    int idx = int(qRound(degrees / 22.5)) % 16;
-    if (idx < 0) idx += 16;
+    if (!std::isfinite(degrees)) return QString::fromLatin1(points[0]);
+    double d = std::fmod(degrees, 360.0);
+    if (d < 0) d += 360.0;
+    const int idx = int(qRound(d / 22.5)) % 16;
     return QString::fromLatin1(points[idx]);
 }
 
