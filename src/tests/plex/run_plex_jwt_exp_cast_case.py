@@ -116,6 +116,44 @@ def handler_counts(binary: str) -> dict:
     }
 
 
+def case_checks(name: str, rp: dict, rs: dict, gs: dict,
+                exp_red: str, exp_green: str, is_bad: bool) -> dict:
+    checks = {
+        "red_plain_decision": rp["decision"] == exp_red,
+        "red_san_decision": rs["decision"] == exp_red,
+        "green_san_decision": gs["decision"] == exp_green,
+        "controls_identical": rp["decision"] == rs["decision"] == gs["decision"]
+                              if not is_bad else True,
+        "green_ubsan_clean": gs["ubsan_reports"] == 0,
+        "all_rc_zero": all(arm["rc"] == 0 for arm in (rp, rs, gs)),
+    }
+    if is_bad:
+        # Out-of-range double -> int saturates to INT64_MIN on some compilers
+        # and INT64_MAX on others. Only the negative input is guaranteed to
+        # overflow the following `- 86400`; require the float-cast report on
+        # every bad input and the signed-overflow report on the negative one.
+        # Both shapes still prove the defect (RED decides PROCEED) and both
+        # UBSan handlers stay exercised.
+        negative = name == "out_of_range_negative"
+        checks.update({
+            "red_plain_proceed": rp["decision"] == "PROCEED",
+            "red_plain_no_ubsan": rp["ubsan_reports"] == 0,
+            "red_san_only_cast_and_overflow": rs["ubsan_reports"] == (
+                rs["ubsan_float_cast_reports"] + rs["ubsan_signed_overflow_reports"]),
+            "red_san_float_cast": rs["ubsan_float_cast_reports"] == 1,
+            "red_san_signed_overflow": (
+                rs["ubsan_signed_overflow_reports"] == 1 if negative
+                else rs["ubsan_signed_overflow_reports"] in (0, 1)),
+            "red_san_overflow_at_int64_min_minus_86400": (
+                rs["ubsan_signed_overflow_reports"] == 0 or any(
+                    "-9223372036854775808 - 86400" in ln for ln in rs["ubsan_lines"])),
+            "green_san_refresh": gs["decision"] == "REFRESH",
+        })
+    else:
+        checks["red_san_no_ubsan"] = rs["ubsan_reports"] == 0
+    return {key: bool(val) for key, val in checks.items()}
+
+
 def run_probe(binary: str, fixture: str, sanitized: bool) -> dict:
     env = dict(os.environ)
     if sanitized:
@@ -175,29 +213,8 @@ def main() -> int:
         for arm, (path, sanitized) in arms.items():
             row["arms"][arm] = run_probe(path, fixture, sanitized)
         rp, rs, gs = (row["arms"][k] for k in ("red_plain", "red_san", "green_san"))
-        checks = {
-            "red_plain_decision": rp["decision"] == exp_red,
-            "red_san_decision": rs["decision"] == exp_red,
-            "green_san_decision": gs["decision"] == exp_green,
-            "controls_identical": rp["decision"] == rs["decision"] == gs["decision"]
-                                  if not is_bad else True,
-            "green_ubsan_clean": gs["ubsan_reports"] == 0,
-            "all_rc_zero": all(row["arms"][a]["rc"] == 0 for a in arms),
-        }
-        if is_bad:
-            checks.update({
-                "red_plain_proceed": rp["decision"] == "PROCEED",
-                "red_plain_no_ubsan": rp["ubsan_reports"] == 0,
-                "red_san_two_findings": rs["ubsan_reports"] == 2,
-                "red_san_float_cast": rs["ubsan_float_cast_reports"] == 1,
-                "red_san_signed_overflow": rs["ubsan_signed_overflow_reports"] == 1,
-                "red_san_overflow_at_int64_min_minus_86400": any(
-                    "-9223372036854775808 - 86400" in ln for ln in rs["ubsan_lines"]),
-                "green_san_refresh": gs["decision"] == "REFRESH",
-            })
-        else:
-            checks["red_san_no_ubsan"] = rs["ubsan_reports"] == 0
-        row["checks"] = {key: bool(val) for key, val in checks.items()}
+        checks = case_checks(name, rp, rs, gs, exp_red, exp_green, is_bad)
+        row["checks"] = checks
         row["pass"] = all(row["checks"].values())
         if not row["pass"]:
             failures.append(name)
