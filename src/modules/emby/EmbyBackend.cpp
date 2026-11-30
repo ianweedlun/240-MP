@@ -407,6 +407,7 @@ void EmbyBackend::authenticate(const QString &serverUrl, const QString &username
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Emby-Authorization", authHeaderValue(QString(), m_deviceId).toLatin1());
@@ -419,6 +420,10 @@ void EmbyBackend::authenticate(const QString &serverUrl, const QString &username
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QByteArray respBody = reply->readAll();
 
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit errorOccurred("CONNECTION FAILED: " + reply->errorString());
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (status == 401)
                 emit errorOccurred("INCORRECT USERNAME OR PASSWORD");
@@ -494,6 +499,7 @@ void EmbyBackend::connect_authenticate(const QString &usernameOrEmail, const QSt
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Application", connectAppHeader().toLatin1());
@@ -506,6 +512,10 @@ void EmbyBackend::connect_authenticate(const QString &usernameOrEmail, const QSt
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QByteArray respBody = reply->readAll();
 
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit connectFailed("CONNECTION FAILED: " + reply->errorString());
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (status == 401)
                 emit connectFailed("INCORRECT EMBY CONNECT EMAIL OR PASSWORD");
@@ -540,6 +550,7 @@ void EmbyBackend::fetchConnectServers() {
     { QUrlQuery q; q.addQueryItem("userId", m_connectUserId); url.setQuery(q); }
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Application", connectAppHeader().toLatin1());
     req.setRawHeader("X-Connect-UserToken", m_connectAccessToken.toLatin1());
@@ -547,6 +558,10 @@ void EmbyBackend::fetchConnectServers() {
     auto *reply = m_nam->get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit connectFailed("FAILED TO LOAD SERVERS: " + reply->errorString());
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             emit connectFailed("FAILED TO LOAD SERVERS: " + reply->errorString());
             return;
@@ -602,6 +617,7 @@ void EmbyBackend::connect_select_server(const QString &serverUrl, const QString 
     { QUrlQuery q; q.addQueryItem("format", "json"); q.addQueryItem("ConnectUserId", m_connectUserId); url.setQuery(q); }
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Application", connectAppHeader().toLatin1());
     req.setRawHeader("X-MediaBrowser-Token", accessKey.toLatin1());
@@ -613,6 +629,10 @@ void EmbyBackend::connect_select_server(const QString &serverUrl, const QString 
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit connectFailed("SERVER EXCHANGE FAILED (HTTP " + QString::number(status) + ")");
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             emit connectFailed("SERVER EXCHANGE FAILED (HTTP " + QString::number(status) + ")");
             return;
