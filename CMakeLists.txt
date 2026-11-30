@@ -487,6 +487,60 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME writefile-probe COMMAND writefile-probe-tests)
 
+    # WEATHER-NWS-TIMEOUT-01 two-sided gate (t_586af983). RED compiles the
+    # sha256-pinned verbatim pre-fix nwsRequest() slice; GREEN compiles the
+    # function extracted verbatim from the shipped WeatherBackend.cpp at build
+    # time (the real bounded transfer timeout). Same driver, run_gate.py judges.
+    option(WEATHER_NWS_GATE_GREEN_PRE
+        "Compile the WEATHER-NWS gate GREEN arm from the pinned pre-fix fixture (control only)" OFF)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(NWS_GATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/weather/tests/weather_nws_timeout_gate)
+    set(NWS_GATE_PRODUCT ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/weather/WeatherBackend.cpp)
+    set(NWS_GATE_GEN ${CMAKE_CURRENT_BINARY_DIR}/weather-nws-timeout-gate/green)
+    file(MAKE_DIRECTORY ${NWS_GATE_GEN})
+    add_custom_command(
+        OUTPUT ${NWS_GATE_GEN}/nws_request.h
+        COMMAND ${Python3_EXECUTABLE} ${NWS_GATE_DIR}/extract_nws_request.py
+                --source ${NWS_GATE_PRODUCT} --out ${NWS_GATE_GEN}/nws_request.h
+        DEPENDS ${NWS_GATE_DIR}/extract_nws_request.py ${NWS_GATE_PRODUCT}
+        COMMENT "Extract shipped nwsRequest() for WEATHER-NWS-TIMEOUT-01 GREEN arm"
+        VERBATIM)
+    add_custom_target(weather_nws_green_header DEPENDS ${NWS_GATE_GEN}/nws_request.h)
+
+    add_executable(weather-nws-timeout-gate-red ${NWS_GATE_DIR}/driver.cpp)
+    target_include_directories(weather-nws-timeout-gate-red PRIVATE ${NWS_GATE_DIR}/red)
+    target_link_libraries(weather-nws-timeout-gate-red PRIVATE Qt6::Core Qt6::Network)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(weather-nws-timeout-gate-red PRIVATE -Wall -Wextra)
+    endif()
+
+    add_executable(weather-nws-timeout-gate-green ${NWS_GATE_DIR}/driver.cpp)
+    add_dependencies(weather-nws-timeout-gate-green weather_nws_green_header)
+    if(WEATHER_NWS_GATE_GREEN_PRE)
+        # Control builds only: GREEN becomes the pinned pre-fix text, so the
+        # default 'fixed' expectation must fail and --expect defect must pass.
+        target_include_directories(weather-nws-timeout-gate-green PRIVATE ${NWS_GATE_DIR}/red)
+    else()
+        target_include_directories(weather-nws-timeout-gate-green PRIVATE ${NWS_GATE_GEN})
+    endif()
+    target_link_libraries(weather-nws-timeout-gate-green PRIVATE Qt6::Core Qt6::Network)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(weather-nws-timeout-gate-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME weather-nws-timeout-gate
+        COMMAND ${Python3_EXECUTABLE} ${NWS_GATE_DIR}/run_gate.py
+            --red-driver $<TARGET_FILE:weather-nws-timeout-gate-red>
+            --green-driver $<TARGET_FILE:weather-nws-timeout-gate-green>
+            --red-fixture ${NWS_GATE_DIR}/red/nws_request.h
+            --green-source ${NWS_GATE_GEN}/nws_request.h
+            --product-source ${NWS_GATE_PRODUCT}
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/weather-nws-timeout-gate-evidence)
+    set_tests_properties(weather-nws-timeout-gate PROPERTIES
+        TIMEOUT 180
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # AppCore -> weather module proxy (issue #53): app-level views load outside
     # the weather module's QQml scope where the module-scope "weatherBackend"
     # context property is null. The location reads are proxied through appCore,
