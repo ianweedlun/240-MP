@@ -10,7 +10,13 @@ and a real loopback `QTcpServer`. Only the `nwsRequest()` on the include path di
 | arm | `nwsRequest()` source | expected behavior |
 |-----|-----------------------|-------------------|
 | RED | `red/nws_request.h`, sha256-pinned verbatim `WeatherBackend.cpp:176-180 @7703a5e` (`700c4a4a…b0a8`) | no `finished`, no `errorOccurred`, no state completion in 3000 ms |
-| GREEN | generated from the shipped `src/modules/weather/WeatherBackend.cpp` by `extract_nws_request.py` (real 5000 ms transfer timeout) | `TimeoutError` (4), exactly one `finished` and one `errorOccurred`, error surfaced, retry allowed, nothing applied, zero live replies |
+| GREEN | generated from the shipped `src/modules/weather/WeatherBackend.cpp` by `extract_nws_request.py` (real 5000 ms transfer timeout) | bounded-timeout terminal error, exactly one `finished` and one `errorOccurred`, error surfaced, retry allowed, nothing applied, zero live replies |
+
+Qt reports the transfer timeout differently by version: `TimeoutError` (4) on
+the lab's Qt 6.11, `OperationCanceledError` (5) on Qt 6.4 (arm64 CI) and the
+Qt 6.7 SDK (x86 CI). Both are accepted, but only alongside an observed wait of
+at least 80 % of the product's 5000 ms transfer budget, so an immediate cancel
+cannot borrow the code and pass.
 
 The RED fixture is checked in and hash-verified at test time. The GREEN header
 is generated from the product source at build time, so deleting the transfer
@@ -40,9 +46,9 @@ Three call-site shapes (`points`, `stations`, `observations/stations`):
   `applied=0`, `retry_allowed=0` after the full 3000 ms window. Counts are
   snapshotted **before** harness cleanup, so the cleanup abort cannot fake a
   terminal event.
-- GREEN: `natural_finish=1`, `finished=1`, `errorOccurred=1`, `last_error=4`,
-  `error_surfaced=1`, `retry_allowed=1`, `applied=0`, zero live replies after
-  cleanup.
+- GREEN: `natural_finish=1`, `finished=1`, `errorOccurred=1`, `last_error` in
+  `{4, 5}`, `error_surfaced=1`, `retry_allowed=1`, `applied=0`, zero live replies
+  after cleanup, and elapsed >= 80 % of the product transfer budget.
 
 Five controls must be green on **both** arms: healthy JSON applied once; 403
 surfaces one error; malformed body handled with one error; connection refused

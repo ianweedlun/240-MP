@@ -81,10 +81,19 @@ def defect_shape(c):
             and c.get("elapsed_ms", 0) >= 2900)
 
 
-def fixed_shape(c):
-    """Fixed shape: bounded transfer timeout, exactly one terminal leg, no leak."""
+def fixed_shape(c, timeout_ms):
+    """Fixed shape: bounded transfer timeout, exactly one terminal leg, no leak.
+
+    Qt 6.4 and the CI's Qt 6.7 SDK report an inactive-transfer timeout as
+    OperationCanceledError (5); Qt 6.11 reports TimeoutError (4). Both are the
+    same product behavior. Require the observed wait to track the product's
+    transfer budget so an immediate cancel or a harness abort cannot borrow
+    either code and pass.
+    """
+    timeout_band_ms = int(timeout_ms * 0.8)
     return (c.get("natural_finish") is True and c.get("finished") == 1
-            and c.get("error_occurred") == 1 and c.get("last_error") == 4
+            and c.get("error_occurred") == 1 and c.get("last_error") in (4, 5)
+            and c.get("elapsed_ms", 0) >= timeout_band_ms
             and c.get("error_surfaced") == 1 and c.get("retry_allowed") == 1
             and c.get("applied") == 0
             and c.get("live_replies_after_cleanup") == 0
@@ -212,8 +221,8 @@ def main():
             ok = c is not None and defect_shape(c)
             check(ok, f"GREEN(control) {name}: expected defect shape, got {c}")
         else:
-            ok = c is not None and fixed_shape(c)
-            check(ok, f"GREEN {name}: expected TimeoutError terminal shape, got {c}")
+            ok = c is not None and fixed_shape(c, timeout_ms)
+            check(ok, f"GREEN {name}: expected bounded-timeout terminal shape, got {c}")
         if ok:
             passed.append(f"GREEN {name}: "
                           f"{'defect control' if args.expect == 'defect' else 'TimeoutError terminal leg'}")
@@ -225,6 +234,8 @@ def main():
             "verbatim_slice_sha256": PINNED_SLICE_SHA256,
             "red_fixture_sha256": red_sha,
             "product_timeout_ms": timeout_ms,
+            "accepted_timeout_errors": [4, 5],
+            "timeout_band_ms": int(timeout_ms * 0.8),
         },
         "red": {k: v for k, v in arms["red"].items() if k != "__order"},
         "green": {k: v for k, v in arms["green"].items() if k != "__order"},
