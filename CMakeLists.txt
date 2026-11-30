@@ -2085,6 +2085,48 @@ if(BUILD_TESTS)
     add_test(NAME vc-plan-total-overflow-gate COMMAND vc-plan-total-overflow-gate-tests)
     set_tests_properties(vc-plan-total-overflow-gate PROPERTIES TIMEOUT 120)
 
+    # VC-CHANNEL-SEED-CAST-UB-01 two-sided gate. GREEN links the SHIPPED
+    # virtual-channels objects and calls the extracted vchan::sanitizedSeed()
+    # seam; RED uses the sha256-pinned pre-fix cast from the pinned RC tip.
+    # Both compile the same cases.h, so every case is an identical assertion.
+    # Run with: ctest -R vc-channel-seed-cast-gate
+    # See src/tests/vc-channel-seed-cast-gate/README.md.
+    set(VCSEED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc-channel-seed-cast-gate)
+    set(VCSEED_EVIDENCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/vc-channel-seed-cast-gate-evidence)
+
+    add_executable(vc-channel-seed-cast-gate-green
+        ${VCSEED_DIR}/driver.cpp ${VCGATE_PRODUCT_SOURCES})
+    set_target_properties(vc-channel-seed-cast-gate-green PROPERTIES AUTOMOC ON)
+    target_compile_definitions(vc-channel-seed-cast-gate-green PRIVATE SEEDGATE_GREEN)
+    target_include_directories(vc-channel-seed-cast-gate-green PRIVATE
+        ${VCSEED_DIR} src src/modules/virtual_channels ${Libdrm_INCLUDE_DIRS})
+    target_link_libraries(vc-channel-seed-cast-gate-green PRIVATE Qt6::Core Qt6::Network)
+    if(Qt6Sql_FOUND)
+        target_link_libraries(vc-channel-seed-cast-gate-green PRIVATE Qt6::Sql)
+    endif()
+    if(NOT APPLE)
+        target_link_libraries(vc-channel-seed-cast-gate-green PRIVATE ${Libdrm_LIBRARIES})
+    endif()
+
+    add_executable(vc-channel-seed-cast-gate-red ${VCSEED_DIR}/driver.cpp)
+    set_target_properties(vc-channel-seed-cast-gate-red PROPERTIES AUTOMOC OFF)
+    target_include_directories(vc-channel-seed-cast-gate-red PRIVATE
+        ${VCSEED_DIR}/red ${VCSEED_DIR} src/modules/virtual_channels)
+    target_link_libraries(vc-channel-seed-cast-gate-red PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vc-channel-seed-cast-gate-green PRIVATE -Wall -Wextra)
+        target_compile_options(vc-channel-seed-cast-gate-red PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME vc-channel-seed-cast-gate
+        COMMAND ${Python3_EXECUTABLE} ${VCSEED_DIR}/run_gate.py
+            --green $<TARGET_FILE:vc-channel-seed-cast-gate-green>
+            --red $<TARGET_FILE:vc-channel-seed-cast-gate-red>
+            --pin ${VCSEED_DIR}/red/gate_seed.h
+            --work-dir ${VCSEED_EVIDENCE_DIR})
+    set_tests_properties(vc-channel-seed-cast-gate PROPERTIES TIMEOUT 180)
+
     # YT-RSS-FEED-UNBOUNDED-01 two-sided gate. RED compiles a sha256-pinned
     # verbatim pre-fix parseRssFeed; GREEN compiles the helpers extracted at
     # build time from the SHIPPED YouTubeBackend.cpp, so removing the entry cap

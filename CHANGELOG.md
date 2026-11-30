@@ -4,6 +4,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Added — Test: checked-in two-sided CTest gate for persisted channel seeds (VC-CHANNEL-SEED-CAST-UB-01)
+- Added `vc-channel-seed-cast-gate`, registered under `BUILD_TESTS`. GREEN links the shipped virtual-channels objects and calls the extracted `vchan::sanitizedSeed()` seam; RED uses the sha256-pinned pre-fix cast from RC tip `7703a5e`. Both compile the same case table, and the orchestrator requires GREEN to pass and RED to fail on all six out-of-range/non-finite inputs.
+- Covers `1.7e308`, `-5`, `4294967296`, NaN, +inf and -inf falling back to `channelNumber`; `4294967295`, `42`, `0`, `-0.0`, absent key and string `"90000"` keeping their legacy values; and the documented fractional policy `3.9 -> 3`. Each case also asserts the first `std::mt19937` draw against a reference value, and GREEN asserts that `serializeSchedule()` writes `double(def.seed)` and that a reload through the parser returns the same seed.
+- Fixtures write `channels.json` into a `QTemporaryDir` dataRoot. Replacing the shipped guard with the pinned cast makes the CTest fail; restoring it gives 78 checks, 0 failed.
+
 ### Added — Test: checked-in two-sided CTest gate for oversized plan totals (VC-PLAN-TOTAL-OVERFLOW-01)
 - Added `vc-plan-total-overflow-gate`, registered under `BUILD_TESTS` so both CI lanes run it with no extra flag. The driver links the shipped virtual-channels product objects rather than a paraphrase, and asserts the published `plan["totalMinutes"]` field.
 - DIRECT arm hands oversized blocks straight to `DayPlan::totalMinutes()`: `715827883 x3` and `1073741823+1073741824+1` saturate to INT_MAX, stay valid and never publish negative. PERSISTED arm writes a hand-edited channel JSON with the same values through `readPlans()` and `channel_plans()`, asserting the `[1,1440]` read-time clamp (4320 and 2881 respectively, both valid). Healthy controls, invalid blocks and the empty plan are covered on both arms.
