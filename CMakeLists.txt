@@ -1332,6 +1332,13 @@ if(BUILD_TESTS)
         ${_vcx}/LocalLibrary.cpp
         ${_vcx}/LibraryDb.cpp
         src/util/ConfigFile.cpp)
+    # VCB now hands the sweep scan to TopUpScanRunner. Keep the runner in this
+    # target even when VCHAN_CROSSWALK_SOURCE_ROOT points at the pre-fix backend
+    # (that arm has neither the file nor the call sites, so the object is inert).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.cpp")
+        target_sources(vchan-crosswalk-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.cpp")
+    endif()
     set_target_properties(vchan-crosswalk-tests PROPERTIES
         AUTOMOC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
     target_include_directories(vchan-crosswalk-tests PRIVATE
