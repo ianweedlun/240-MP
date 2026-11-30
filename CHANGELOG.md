@@ -4,6 +4,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Fixed — Virtual channels: oversized plan blocks no longer wrap the published day total negative (VC-PLAN-TOTAL-OVERFLOW-01, accumulator)
+- Root cause: `DayPlan::totalMinutes()` summed block minutes into a plain `int`. Three 715827883-minute blocks wrapped to -2147483647, so `DayPlan::isValid()` dropped the populated plan and `VirtualChannelsBackend::channel_plans()` published the negative total to the QML plan screen. UBSan aborts on the signed overflow.
+- Fix: the accumulator is now `qint64` and the result saturates at `std::numeric_limits<int>::max()` before the cast back to `int`, with a negative guard so the published value can never be negative. The `int totalMinutes() const` signature, both `isValid()` contracts, and every caller are unchanged.
+- Validation: a probe compiled from the shipped slice with the verbatim torture-gate driver gives INT_MAX / valid=1 / published=INT_MAX for 715827883 x3 and 1073741823+1073741824+1, 180 for 30+60+90 and 0 for empty; 12/12 checks pass on both plain and UBSan (`-fsanitize=undefined,signed-integer-overflow -fno-sanitize-recover=all`) builds with rc=0. Full local build and ctest green apart from the known build-dir-CWD `palette-consistency` artifact, which passes 6/6 from the source root.
+
 ### Fixed — Virtual channels: hand-edited plan minutes no longer overflow the published day total (VC-PLAN-TOTAL-OVERFLOW-01, read-time bound)
 - Root cause: `VirtualChannelsBackend::readPlans()` loaded a persisted block's `minutes` with a bare `toInt(0)`. The UI edit path capped minutes at `[1, 24*60]`, but a hand-edited channel JSON survives restart and bypassed that path, so values such as 715827883 reached `DayPlan::totalMinutes()`'s signed `int` accumulator.
 - Fix: `readPlans()` now clamps positive minutes to `[1, 1440]` using the same `qBound(1, value, 24*60)` the UI uses. Non-positive values are left untouched, so a missing key's `toInt(0)` default and negative values are still rejected by `PlanBlock::isValid()` and dropped exactly as before. The UI edit path and `DayPlan::totalMinutes()` are unchanged.

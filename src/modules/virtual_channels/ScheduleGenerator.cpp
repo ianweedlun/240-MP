@@ -7,7 +7,9 @@
 #include <QDateTime>
 #include <QHash>
 #include <QTimeZone>
+#include <QtGlobal>
 
+#include <limits>
 #include <random>
 
 namespace vchan {
@@ -100,10 +102,15 @@ bool DayPlan::airsOn(int qtDayOfWeek) const {
 }
 
 int DayPlan::totalMinutes() const {
-    int total = 0;
+    qint64 total = 0;
     for (const PlanBlock &b : blocks)
         if (b.isValid()) total += b.minutes;
-    return total;
+    // Saturate rather than wrap: a negative total makes isValid() drop a
+    // populated plan and publishes a bogus value to the QML plan screen.
+    const int maxTotal = std::numeric_limits<int>::max();
+    if (total > maxTotal) return maxTotal;
+    if (total < 0) return 0;
+    return static_cast<int>(total);
 }
 
 bool DayPlan::isValid() const {
