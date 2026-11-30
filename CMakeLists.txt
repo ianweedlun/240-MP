@@ -1635,6 +1635,61 @@ if(BUILD_TESTS)
         TIMEOUT 120
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
+    # YT-RSS-FEED-UNBOUNDED-01 two-sided gate. RED compiles a sha256-pinned
+    # verbatim pre-fix parseRssFeed; GREEN compiles the helpers extracted at
+    # build time from the SHIPPED YouTubeBackend.cpp, so removing the entry cap
+    # turns this test red. YTRSS_SOURCE exists only for negative-control runs.
+    # See src/tests/yt-rss-bounded-gate/README.md.
+    set(YTRSS_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/yt-rss-bounded-gate)
+    set(YTRSS_SOURCE "${CMAKE_SOURCE_DIR}/src/modules/youtube/YouTubeBackend.cpp"
+        CACHE FILEPATH "Product source extracted into the yt-rss-bounded-gate GREEN arm")
+    set(YTRSS_EVIDENCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/yt-rss-bounded-gate-evidence)
+    set(YTRSS_PRODUCT_INC ${YTRSS_EVIDENCE_DIR}/rss_parse.inc)
+    set(YTRSS_PRODUCT_META ${YTRSS_EVIDENCE_DIR}/product_meta.json)
+
+    add_custom_command(
+        OUTPUT ${YTRSS_PRODUCT_INC} ${YTRSS_PRODUCT_META}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${YTRSS_EVIDENCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${YTRSS_GUARD_DIR}/extract_rss_parse.py
+                --source ${YTRSS_SOURCE}
+                --out ${YTRSS_PRODUCT_INC}
+                --meta ${YTRSS_PRODUCT_META}
+        DEPENDS ${YTRSS_SOURCE} ${YTRSS_GUARD_DIR}/extract_rss_parse.py
+        COMMENT "Extracting current parseRssFeed for yt-rss-bounded-gate GREEN arm"
+        VERBATIM)
+    add_custom_target(ytrss-extract DEPENDS ${YTRSS_PRODUCT_INC} ${YTRSS_PRODUCT_META})
+
+    add_executable(yt-rss-bounded-gate-red ${YTRSS_GUARD_DIR}/driver.cpp)
+    set_target_properties(yt-rss-bounded-gate-red PROPERTIES AUTOMOC OFF CXX_STANDARD 17)
+    target_include_directories(yt-rss-bounded-gate-red PRIVATE
+        ${YTRSS_GUARD_DIR}/red ${YTRSS_GUARD_DIR})
+    target_link_libraries(yt-rss-bounded-gate-red PRIVATE Qt6::Core)
+
+    add_executable(yt-rss-bounded-gate-green ${YTRSS_GUARD_DIR}/driver.cpp)
+    add_dependencies(yt-rss-bounded-gate-green ytrss-extract)
+    set_target_properties(yt-rss-bounded-gate-green PROPERTIES AUTOMOC OFF CXX_STANDARD 17)
+    target_include_directories(yt-rss-bounded-gate-green PRIVATE
+        ${YTRSS_EVIDENCE_DIR} ${YTRSS_GUARD_DIR})
+    target_link_libraries(yt-rss-bounded-gate-green PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(yt-rss-bounded-gate-red PRIVATE
+            -Wall -Wextra -fno-sanitize=address,undefined)
+        target_compile_options(yt-rss-bounded-gate-green PRIVATE
+            -Wall -Wextra -fno-sanitize=address,undefined)
+    endif()
+
+    add_test(NAME yt-rss-bounded-gate
+        COMMAND ${Python3_EXECUTABLE} ${YTRSS_GUARD_DIR}/run_yt_rss_bounded_gate.py
+            --red-driver $<TARGET_FILE:yt-rss-bounded-gate-red>
+            --green-driver $<TARGET_FILE:yt-rss-bounded-gate-green>
+            --red-fixture ${YTRSS_GUARD_DIR}/red/rss_parse.inc
+            --product-meta ${YTRSS_PRODUCT_META}
+            --work-dir ${YTRSS_EVIDENCE_DIR}/run)
+    set_tests_properties(yt-rss-bounded-gate PROPERTIES
+        TIMEOUT 180
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Subscription-union dedup (#128): videoId repeat + live double-post
     # collapse, with the far-apart same-title and missing-metadata safety arms.
     add_executable(yt-feed-dedup-tests
