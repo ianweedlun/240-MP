@@ -105,9 +105,14 @@ sshrun() { ssh -p "$PORT" -o ConnectTimeout=15 -i "$KEYFILE" -o StrictHostKeyChe
 scpput() { scp -P "$PORT" -o ConnectTimeout=15 -i "$KEYFILE" -o StrictHostKeyChecking=accept-new "$1" "$2"; }
 
 # ── Skip-gate fast path (mirrors the `deploy-pi` job in .github/workflows/ci.yml) ──
-# The authoritative marker lives in the CI user's home (/home/ghdeploy/.240mp-last-deployed-rev;
-# the workflow's PI_SSH_USERNAME is ghdeploy). Read that first (world-readable), then our own
-# copy (written by this path) — either marker satisfying the gate is a legitimate skip.
+# SINGLE marker file since 2026-12-01: /home/ian/.240mp-last-deployed-rev is THE
+# marker; /home/ghdeploy/.240mp-last-deployed-rev is a symlink to it (created
+# 2026-12-01 because CI's PI_SSH_USERNAME=ghdeploy and the agent path writes
+# $HOME as ian — two real files drifted and every probe read stale "both".
+# Marker truth = the file ian's path and the symlink resolve to. The workflow's
+# $HOME/.240mp-last-deployed-rev (ghdeploy) and this script's $HOME (ian) are
+# therefore the SAME file; read ian's copy first, ghdeploy's symlink fallback is
+# retained for hosts where the symlink hasn't been applied yet.
 REV_SHA=""
 if [ -n "${COMMIT:-}" ]; then
     REV_SHA="$COMMIT"

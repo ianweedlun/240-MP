@@ -408,7 +408,19 @@ jobs:
           CURRENT_OWNER=$($SSH "cat \$HOME/.240mp-rc-deployed-pr 2>/dev/null" || true)
           if [ "$MODE" = 'rc' ]; then
             case "$CURRENT_OWNER" in
-              burst:*) echo "::error::another burst RC is active ($CURRENT_OWNER); restore it first" >&2; exit 1 ;;
+              # Expected guard-abort, not a deploy fault: do NOT surface as a red
+              # run. Warn + exit 0 with an explicit SKIPPED summary so cron/board
+              # probes read a distinct "blocked by guard" signal instead of a
+              # fake deploy failure (seen 2026-11-30: run 46542381298 + 46534105155).
+              burst:*)
+                echo "::warning::another burst RC is active ($CURRENT_OWNER); deploy SKIPPED (guard) — restore it first, then re-dispatch" >&2
+                {
+                  echo "### Burst RC — SKIPPED (guard-abort, not a failure)"
+                  echo "- another burst RC is active: \`$CURRENT_OWNER\`"
+                  echo "- no deploy attempted; dispatch \`mode=restore\` then re-dispatch \`mode=rc\`"
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+                ;;
             esac
             OFFICIAL=$($SSH "cat \$HOME/.240mp-last-deployed-rev 2>/dev/null" || true)
             if [ -z "$OFFICIAL" ]; then
