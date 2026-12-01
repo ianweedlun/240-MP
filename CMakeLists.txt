@@ -2222,10 +2222,12 @@ if(BUILD_TESTS)
         set_target_properties(${_prefix}-asan PROPERTIES AUTOMOC OFF)
         target_include_directories(${_prefix}-asan PRIVATE ${incdir})
         target_link_libraries(${_prefix}-asan PRIVATE Qt6::Core)
+        # ASan only (no explicit -fsanitize=leak): LSan is implied on Linux and
+        # -fsanitize=leak is rejected by Apple clang, mirroring the other gates.
         target_compile_options(${_prefix}-asan PRIVATE
-            -fsanitize=address,leak -fno-omit-frame-pointer -O1 -g)
+            -fsanitize=address -fno-omit-frame-pointer -O1 -g)
         target_link_options(${_prefix}-asan PRIVATE
-            -fsanitize=address,leak)
+            -fsanitize=address)
     endforeach()
 
     add_test(NAME yt-negative-cache-poison-gate
