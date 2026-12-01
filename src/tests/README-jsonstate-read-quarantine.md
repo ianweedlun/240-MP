@@ -21,17 +21,25 @@ corrupt JSON files at runtime in a temporary evidence directory.
 
 ## Gate
 
-For each of 1, 8, 16 and 64 MiB, with a 20 ms same-thread heartbeat timer:
+For each of 1, 8, 16 and 64 MiB, with a 20 ms same-thread heartbeat timer, the
+two arms assert different shapes for an **oversize** file (either arm's
+expectation pins its contract):
 
-| assertion | bound |
-|---|---|
-| load status | `ParseError` |
-| quarantine marker | present |
-| bytes retained in `LoadResult::raw` | <= 64 KiB |
-| quarantine bytes on disk (primary + siblings) | <= 64 KiB + 256 B |
-| peak RSS delta | <= 24 MiB |
-| max same-thread heartbeat gap | <= 60 ms |
-| `deviceId` recovered from the bounded prefix | `recoverable-device-id` |
+| assertion | RED (pre-fix readAll) | GREEN (fixed) |
+|---|---|---|
+| load status | `ParseError` | `ReadError` |
+| quarantine marker | present | absent |
+| live file | quarantined/preserved truncated | present at full original size |
+| bytes retained in `LoadResult::raw` | <= 64 KiB (FALSE: readAll) | empty |
+| quarantine bytes on disk | <= 64 KiB + 256 B (FALSE: full copy) | 0 |
+| peak RSS delta | <= 24 MiB | <= 24 MiB |
+| max same-thread heartbeat gap | <= 60 ms | <= 60 ms |
+| `deviceId` recovered from raw | `recoverable-device-id` | empty (raw cleared) |
+
+RED must **fail** the gate at every size (its `readAll` reads and copies the
+whole file, overshooting the budget); GREEN must **pass** — an oversize file is
+classified `ReadError` and left byte-for-byte intact with no quarantine
+(STATE-OVERSIZE-VALID-CLOBBER-01), so it is never parsed, copied or scanned.
 
 Six behavior controls run on **both** arms: `valid` (two round-trips),
 `corrupt` (first-incident rename + routine save refused), `explicit` (explicit

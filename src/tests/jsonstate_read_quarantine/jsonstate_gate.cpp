@@ -158,12 +158,28 @@ static int oversizeCase(const QString &arm, const QString &path, qint64 expected
             maxGap = beats[i] - beats[i - 1];
 
     const qint64 qBytes = quarantineBytes(path);
-    const bool pass = lr.status == jsonstate::Status::ParseError &&
-                      lr.quarantined() &&
-                      lr.raw.size() <= jsonstate::READ_BUDGET &&
-                      qBytes <= jsonstate::READ_BUDGET + 256 &&
-                      rssDelta <= 24L * 1024 * 1024 && maxGap <= 60.0 &&
-                      recovered == QLatin1String("recoverable-device-id");
+    // RED (pre-fix readAll) must FAIL the bounded gate: raw overshoots the
+    // budget and RSS/gaps blow up. GREEN (fixed) classifies oversize as
+    // ReadError and leaves the file byte-for-byte intact with no quarantine.
+    bool pass = false;
+    if (isRed(arm)) {
+        pass = lr.status == jsonstate::Status::ParseError &&
+               lr.quarantined() &&
+               lr.raw.size() <= jsonstate::READ_BUDGET &&
+               qBytes <= jsonstate::READ_BUDGET + 256 &&
+               rssDelta <= 24L * 1024 * 1024 && maxGap <= 60.0 &&
+               recovered == QLatin1String("recoverable-device-id");
+    } else {
+        const bool intact = QFileInfo::exists(path) &&
+                            QFileInfo(path).size() == expectedSize;
+        pass = lr.status == jsonstate::Status::ReadError &&
+               !lr.quarantined() &&
+               lr.raw.isEmpty() &&
+               qBytes == 0 &&
+               intact &&
+               rssDelta <= 24L * 1024 * 1024 && maxGap <= 60.0 &&
+               recovered.isEmpty();
+    }
 
     const QString extra = QStringLiteral(
         "status=%1 qbytes=%2 rssdelta=%3 gapms=%4 wallms=%5 size=%6 recovered=%7 beats=%8")

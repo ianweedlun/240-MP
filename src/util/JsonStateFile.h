@@ -75,8 +75,8 @@ inline QString quarantinePathFor(const QString &path)
 // Bound every step of a corrupt local state file's handling — read, JSON
 // parse, quarantine copy and scalar recovery — so one oversized file cannot
 // cost an unbounded read plus a full-text UTF-16 scan on the GUI thread. An
-// oversize file is classified as a ParseError; only its bounded prefix is
-// parsed, preserved and scanned.
+// oversize file is left untouched and reported as a ReadError; it is never
+// parsed, quarantined or scanned.
 inline constexpr qint64 READ_BUDGET = 64 * 1024;
 inline const QByteArray TRUNCATION_MARKER = QByteArrayLiteral("\n[TRUNCATED-BY-READ-BUDGET]");
 
@@ -149,9 +149,9 @@ inline QString quarantineRaw(const QString &path, const QByteArray &raw,
 
 // Load one JSON object state file. ParseError and NotObject quarantine the
 // raw bytes before returning, so callers cannot accidentally rewrite first.
-// The read is capped at READ_BUDGET: a file larger than that is a ParseError
-// before any JSON parse or recovery scan, and only its bounded prefix is
-// preserved in quarantine.
+// The read is capped at READ_BUDGET: a file larger than that is reported as a
+// ReadError before any JSON parse, quarantine or recovery scan, and the live
+// file is left untouched.
 inline LoadResult load(const QString &path)
 {
     LoadResult result;
@@ -177,14 +177,24 @@ inline LoadResult load(const QString &path)
         return result;
     }
 
+    if (oversize) {
+        // An oversize file is unreadable under the bounded read: classify it
+        // as a ReadError and leave the live file byte-for-byte alone. No
+        // quarantine, no truncation, no delete — a valid state file must not
+        // be destroyed just because it outgrew the read budget. A future
+        // partition-aware read path can replace this branch.
+        result.status = Status::ReadError;
+        result.errorString = QStringLiteral("state file exceeds read budget (left untouched)");
+        result.raw.clear();
+        return result;
+    }
+
     QJsonParseError parseError;
     const QJsonDocument doc = QJsonDocument::fromJson(result.raw, &parseError);
-    if (oversize || parseError.error != QJsonParseError::NoError) {
+    if (parseError.error != QJsonParseError::NoError) {
         result.status = Status::ParseError;
-        result.errorString = oversize
-            ? QStringLiteral("state file exceeds read budget")
-            : parseError.errorString();
-        result.quarantinePath = quarantineRaw(path, result.raw, oversize);
+        result.errorString = parseError.errorString();
+        result.quarantinePath = quarantineRaw(path, result.raw);
         return result;
     }
     if (!doc.isObject()) {
