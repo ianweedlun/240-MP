@@ -16,6 +16,8 @@
 #include <QSaveFile>
 #include <QString>
 
+#include <cmath>
+
 namespace ytneg {
 
 // Permanent failures may be retried after one day. This is deliberately a
@@ -64,15 +66,27 @@ inline QString recordFailure(QJsonObject &cache, const QString &videoId,
 
 // Canonical class while the entry is inside its TTL; empty means the caller
 // must make a fresh resolve attempt. Expiry is strict at the 24 h boundary.
+//
+// NEG-TTL-01: the persisted `failedAt` stamp is user-editable and untrusted.
+// Read it as a double with an explicit isDouble()/isfinite()/range guard
+// BEFORE any arithmetic, and test the TTL by subtracting the TTL from the
+// trusted *now* rather than adding it to the untrusted stamp. The shipped
+// form (`nowEpoch >= failedAt + kNegativeCacheTtlS`) wraps negative when a
+// poisoned-but-representable stamp (e.g. 2^63-1024) is added to the TTL,
+// silently dropping the permanent-class verdict on every resolve; a 1e308
+// stamp trips the float->int cast itself. A future stamp (failedAt > now) is
+// also rejected as untrusted rather than treated as fresh.
 inline QString freshFailureClass(const QJsonObject &cache, const QString &videoId,
                                  qint64 nowEpoch)
 {
     const QJsonObject entry = cache.value(videoId).toObject();
-    const qint64 failedAt = static_cast<qint64>(
-        entry.value(QStringLiteral("failedAt")).toDouble());
+    const QJsonValue failedAtVal = entry.value(QStringLiteral("failedAt"));
+    const double failedAtD = failedAtVal.isDouble() ? failedAtVal.toDouble() : 0.0;
     const QString failureClass = entry.value(QStringLiteral("reason")).toString();
-    if (failedAt <= 0 || permanentFailureClass(failureClass) != failureClass
-        || nowEpoch >= failedAt + kNegativeCacheTtlS)
+    if (failedAtD <= 0.0 || !std::isfinite(failedAtD)
+        || permanentFailureClass(failureClass) != failureClass
+        || failedAtD > static_cast<double>(nowEpoch)
+        || failedAtD <= static_cast<double>(nowEpoch) - kNegativeCacheTtlS)
         return QString();
     return failureClass;
 }
