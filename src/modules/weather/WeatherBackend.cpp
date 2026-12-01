@@ -435,7 +435,22 @@ void WeatherBackend::startMusic() {
                                                           Qt::CaseInsensitive) == 0
                              : setting.toBool(true);
     if (!enabled) return;
-    if (m_music) return;
+    if (m_music) {
+        // QProcess::FailedToStart never emits finished(): a failed spawn (a
+        // dead or missing mpv binary) lands in NotRunning at the next event
+        // loop iteration, not Running, and the pointer would otherwise make
+        // every later startMusic() a no-op via the guard above, killing
+        // background music until restart (WEATHER-MUSIC-SPAWN-FAIL-01).
+        // Release a definitively-not-running process so the next visit can
+        // retry. Only *NotRunning* is the poison class: a Starting process is
+        // on its way to Running, and tearing it down here would regress the
+        // healthy-spawn path.
+        if (m_music->state() == QProcess::NotRunning) {
+            stopMusic();
+        } else {
+            return; // Starting or genuinely running: guard the restart
+        }
+    }
 
     const QStringList tracks = musicPlaylist();
     if (tracks.isEmpty()) return;
@@ -475,6 +490,15 @@ void WeatherBackend::startMusic() {
     connect(m_music, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
         qInfo("[Weather] music process exited");
         stopMusic();
+    });
+    // started() fires only when exec actually succeeded. A FailedToStart
+    // spawn (dead/missing binary, ENOENT) never reaches here, so announcing
+    // "music started" from this slot keeps the log honest: it is not printed
+    // for a spawn that failed (WEATHER-MUSIC-SPAWN-FAIL-01). The count is
+    // captured because `tracks` is a local.
+    connect(m_music, &QProcess::started, this,
+            [this, n = static_cast<long long>(tracks.size())]() {
+        qInfo("[Weather] music started — %lld track(s)", n);
     });
     m_music->start(bin, args);
 
@@ -538,7 +562,6 @@ void WeatherBackend::startMusic() {
     m_musicConnect->setInterval(kMusicIpcBaseMs);
     m_musicConnect->start();
 
-    qInfo("[Weather] music started — %lld track(s)", static_cast<long long>(tracks.size()));
     emit musicStateChanged();
 }
 
