@@ -2182,6 +2182,67 @@ if(BUILD_TESTS)
         TIMEOUT 180
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
+    # YT-NEGATIVE-CACHE-TTL-OVERFLOW-01 two-sided gate (t_425436b1). RED
+    # compiles a sha256-pinned verbatim pre-fix YtNegativeCache.h fixture
+    # (97a5c6cc...); GREEN compiles the SHIPPED src/util/YtNegativeCache.h from
+    # the same driver. Three build modes per arm:
+    #   plain (-O2)  -> behavioral contract on the real production path
+    #   ubsan        -> signed-add wrap + float-cast must abort on RED
+    #   asan         -> ASan+LeakSanitizer memory-cleanliness on every case
+    # The orchestrator (run_yt_negative_cache_poison_gate.py) asserts the
+    # two-sided matrix. Reverting the fix in the product header turns GREEN
+    # red; replacing the red fixture with fixed text fails the integrity check.
+    # See src/tests/yt-negative-cache-poison-gate/README.md.
+    set(YTNEG_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/yt-negative-cache-poison-gate)
+    set(YTNEG_PRODUCT_INCLUDE "${CMAKE_SOURCE_DIR}/src/util"
+        CACHE PATH "YtNegativeCache.h include dir for the GREEN arm (default: shipped header)")
+
+    # arm_suffix = red|green; include_dir = pinned fixture | product header.
+    foreach(PAIR "red;${YTNEG_GUARD_DIR}/red" "green;${YTNEG_PRODUCT_INCLUDE}")
+        list(GET PAIR 0 arm)
+        list(GET PAIR 1 incdir)
+        set(_prefix "yt-negative-cache-poison-gate-${arm}")
+        add_executable(${_prefix}-plain ${YTNEG_GUARD_DIR}/driver.cpp)
+        set_target_properties(${_prefix}-plain PROPERTIES AUTOMOC OFF)
+        target_include_directories(${_prefix}-plain PRIVATE ${incdir})
+        target_link_libraries(${_prefix}-plain PRIVATE Qt6::Core)
+        target_compile_options(${_prefix}-plain PRIVATE -O2 -Wall -Wextra)
+
+        add_executable(${_prefix}-ubsan ${YTNEG_GUARD_DIR}/driver.cpp)
+        set_target_properties(${_prefix}-ubsan PROPERTIES AUTOMOC OFF)
+        target_include_directories(${_prefix}-ubsan PRIVATE ${incdir})
+        target_link_libraries(${_prefix}-ubsan PRIVATE Qt6::Core)
+        target_compile_options(${_prefix}-ubsan PRIVATE
+            -fsanitize=undefined -fsanitize=float-cast-overflow
+            -fno-sanitize-recover=all -fno-omit-frame-pointer -O1 -g)
+        target_link_options(${_prefix}-ubsan PRIVATE
+            -fsanitize=undefined -fsanitize=float-cast-overflow)
+
+        add_executable(${_prefix}-asan ${YTNEG_GUARD_DIR}/driver.cpp)
+        set_target_properties(${_prefix}-asan PROPERTIES AUTOMOC OFF)
+        target_include_directories(${_prefix}-asan PRIVATE ${incdir})
+        target_link_libraries(${_prefix}-asan PRIVATE Qt6::Core)
+        target_compile_options(${_prefix}-asan PRIVATE
+            -fsanitize=address,leak -fno-omit-frame-pointer -O1 -g)
+        target_link_options(${_prefix}-asan PRIVATE
+            -fsanitize=address,leak)
+    endforeach()
+
+    add_test(NAME yt-negative-cache-poison-gate
+        COMMAND ${Python3_EXECUTABLE}
+            ${YTNEG_GUARD_DIR}/run_yt_negative_cache_poison_gate.py
+            --red-plain $<TARGET_FILE:yt-negative-cache-poison-gate-red-plain>
+            --green-plain $<TARGET_FILE:yt-negative-cache-poison-gate-green-plain>
+            --red-ubsan $<TARGET_FILE:yt-negative-cache-poison-gate-red-ubsan>
+            --green-ubsan $<TARGET_FILE:yt-negative-cache-poison-gate-green-ubsan>
+            --red-asan $<TARGET_FILE:yt-negative-cache-poison-gate-red-asan>
+            --green-asan $<TARGET_FILE:yt-negative-cache-poison-gate-green-asan>
+            --fixture ${YTNEG_GUARD_DIR}/red/YtNegativeCache.h
+            --expected-fixture-sha256 97a5c6cc272906ca6f4dce144bd20e4d8ac6f344b476752bb1819757bc0c6c03)
+    set_tests_properties(yt-negative-cache-poison-gate PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Subscription-union dedup (#128): videoId repeat + live double-post
     # collapse, with the far-apart same-title and missing-metadata safety arms.
     add_executable(yt-feed-dedup-tests
