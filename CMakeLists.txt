@@ -491,6 +491,31 @@ if(BUILD_TESTS)
     add_test(NAME weather-music-ipc-retry COMMAND weather-music-ipc-retry-tests)
     set_tests_properties(weather-music-ipc-retry PROPERTIES RUN_SERIAL TRUE)
 
+    # Permanent gate for WEATHER-MUSIC-SPAWN-FAIL-01: QProcess::FailedToStart
+    # never emits finished(), so a failed mpv spawn (dead/missing binary) used
+    # to leave m_music non-null and NotRunning and every later startMusic() was
+    # a no-op until app restart. Drives the real WeatherBackend against a fake
+    # `mpv` on a controlled PATH (heartbeat file as the spawn witness); the RED
+    # case swaps in a healthy fake after a failed-to-start spawn and asserts the
+    # retry re-spawns. Fails on the pre-fix source, passes on the fixed source.
+    # Serial: each case owns a QTemporaryDir for TMPDIR (the product derives the
+    # mpv IPC socket path from QDir::tempPath()), the heartbeat and the fakes.
+    add_executable(weather-music-spawn-fail-tests
+        src/modules/weather/tests/WeatherMusicSpawnFailTest.cpp
+        src/modules/weather/WeatherBackend.cpp
+        src/util/ConfigFile.cpp
+        src/util/MpvBasicOptions.cpp
+        src/util/MpvLocator.cpp)
+    set_target_properties(weather-music-spawn-fail-tests PROPERTIES AUTOMOC ON)
+    target_link_libraries(weather-music-spawn-fail-tests PRIVATE
+        Qt6::Core Qt6::Network Qt6::Test)
+    target_include_directories(weather-music-spawn-fail-tests PRIVATE src)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(weather-music-spawn-fail-tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME weather-music-spawn-fail COMMAND weather-music-spawn-fail-tests)
+    set_tests_properties(weather-music-spawn-fail PROPERTIES RUN_SERIAL TRUE)
+
     # Standalone probe: does a QTemporaryDir QFile write persist?
     add_executable(writefile-probe-tests
         src/modules/weather/tests/WriteFileProbeTest.cpp)
