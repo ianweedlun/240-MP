@@ -36,6 +36,14 @@ on:
 # artifact, else the archived pi-rc-tarball-<sha12> — and when neither exists it prints
 # an explicit IDENTITY(expected): SKIPPED with the measured reason. The answer to "is the
 # Pi on this sha's build?" is "no build exists", which is a fact, not no opinion.
+#
+# The anchor is the DEPLOY PAYLOAD, not any build (card t_94a6d193). ci.yml strips
+# install/usr/local/bin/240mp and tars THAT up as `tarball-linux-arm64` — the file the
+# deploy installs — while `240mp-linux-arm64` still uploads build/240mp from before the
+# strip. Hashing the pre-strip build made every correct beta deploy report
+# state=DRIFT (run 47095653332: installed d6b32592… vs pre-strip 63bd788b…, both from
+# CI run 47092157314). scripts/pi-probe-anchor.sh extracts ./usr/local/bin/240mp from the
+# payload artifact and is unit-tested by scripts/pi-probe-anchor-test.sh.
 
 jobs:
   probe:
@@ -84,6 +92,17 @@ jobs:
       actions: read
       contents: read
     steps:
+      # FACT 1's anchor is assembled by scripts/pi-probe-anchor.sh (card
+      # t_94a6d193). It is checked in so the artifact-selection rule — the deploy
+      # payload, never the pre-strip build — is unit-tested offline
+      # (scripts/pi-probe-anchor-test.sh, CTest "pi-probe-anchor") instead of
+      # living only inside this YAML, where the last version quietly hashed the
+      # wrong artifact.
+      - name: Checkout (scripts/pi-probe-anchor.sh)
+        uses: actions/checkout@v4.2.2
+        with:
+          fetch-depth: 1
+
       - name: Stage identity key
         run: |
           umask 077
@@ -676,14 +695,34 @@ jobs:
           echo "expected_sha=$SHA (source=$SHA_SRC)"
           echo "EXPECTED_SHA_SRC=$SHA_SRC" >> $GITHUB_ENV
 
-          # ci_md5 <sha> — resolves ci.yml's arm64 artifact md5 for that sha and leaves
-          # the answer in files, NOT on stdout: a `$(...)` call runs in a subshell, so
-          # globals set inside would be lost (that bug once blanked these reasons).
+          # ci_md5 <sha> — resolves the md5 of the run's DEPLOY PAYLOAD for that sha
+          # and leaves the answer in files, NOT on stdout: a `$(...)` call runs in a
+          # subshell, so globals set inside would be lost (that bug once blanked
+          # these reasons).
+          #
+          # The anchor is the binary inside `tarball-linux-arm64` — the file the
+          # deploy job ships and 240mp-ci-deploy.sh installs — NOT
+          # `240mp-linux-arm64`, which uploads build/240mp BEFORE ci.yml's
+          # `strip --strip-unneeded`. Hashing the pre-strip build made every
+          # correct beta deploy read state=DRIFT (card t_94a6d193, run 47095653332:
+          # installed d6b32592… vs pre-strip 63bd788b…, same CI run 47092157314).
+          # scripts/pi-probe-anchor.sh owns the selection rule and its tests.
           CI_RUN=""
           CI_WHY=""
+          # grab <artifacts-json> <artifact-name> <out-file> — download one live
+          # artifact, 1 on absent/failed (the caller just leaves the file missing).
+          grab() {
+            local arts=$1 name=$2 out=$3 u
+            u=$(printf '%s' "$arts" | jq -r --arg n "$name" \
+              '[.artifacts[]? | select(.name==$n and .expired==false)] | first | .archive_download_url // empty')
+            [ -n "$u" ] || return 1
+            curl -sSL -H "$AUTH" "$u" -o "$out" 2>/dev/null || { rm -f "$out"; return 1; }
+            [ -s "$out" ] || { rm -f "$out"; return 1; }
+          }
           ci_md5() {
-            local sha=$1 run dl n resp names
+            local sha=$1 run arts n resp names dir out
             : > /tmp/ci_md5.txt
+            : > /tmp/ci_src.txt
             CI_RUN=""; CI_WHY=""
             run=$(curl -s -H "$AUTH" "$API/actions/runs?head_sha=$sha&per_page=50" \
               | jq -r '[.workflow_runs[] | select(.name=="CI" and .event=="push")] | first | .id // empty')
@@ -700,33 +739,36 @@ jobs:
               printf '%s' "$CI_RUN" > /tmp/ci_run.txt; printf '%s' "$CI_WHY" > /tmp/ci_why.txt
               return 0
             fi
-            dl=$(curl -s -H "$AUTH" "$API/actions/runs/$run/artifacts?per_page=50" \
-              | jq -r '[.artifacts[]? | select(.name=="240mp-linux-arm64" and .expired==false)] | first | .archive_download_url // empty')
-            if [ -z "$dl" ]; then
-              CI_WHY="CI push run $run has no live 240mp-linux-arm64 artifact (expired, or the run failed before upload)"
-            elif curl -sSL -H "$AUTH" "$dl" -o /tmp/ci.zip; then
-              rm -rf /tmp/ci; mkdir -p /tmp/ci
-              if unzip -o -q /tmp/ci.zip -d /tmp/ci; then
-                md5sum /tmp/ci/240mp 2>/dev/null | awk '{print $1}' > /tmp/ci_md5.txt
-              else
-                CI_WHY="unzip failed for CI run $run"
-              fi
-            else
-              CI_WHY="artifact download failed for CI run $run"
-            fi
+            dir=/tmp/ci_art
+            rm -rf "$dir"; mkdir -p "$dir"
+            arts=$(curl -s -H "$AUTH" "$API/actions/runs/$run/artifacts?per_page=50")
+            # build.zip is diagnostic only: it is what the OLD probe hashed, so
+            # keeping it lets the reason name the exact mistake when the payload
+            # has expired.
+            grab "$arts" tarball-linux-arm64 "$dir/deploy.zip" || true
+            grab "$arts" 240mp-linux-arm64 "$dir/build.zip" || true
+            out=$(bash scripts/pi-probe-anchor.sh "$dir" "ci-push run $run tarball-linux-arm64")
+            printf '%s\n' "$out" | sed -n 's/^ANCHOR_MD5=//p' | head -1 > /tmp/ci_md5.txt
+            printf '%s\n' "$out" | sed -n 's/^ANCHOR_SRC=//p' | head -1 > /tmp/ci_src.txt
+            CI_WHY=$(printf '%s\n' "$out" | sed -n 's/^ANCHOR_WHY=//p' | head -1)
             printf '%s' "$CI_RUN" > /tmp/ci_run.txt; printf '%s' "$CI_WHY" > /tmp/ci_why.txt
           }
 
-          # rc_tarball_md5 <sha12> -> md5 of the pi-rc.yml deploy artifact for that sha,
-          # empty when absent. Deliberately NOT pi-rc-buildonly-*: that lane recompiles
-          # the same ref separately, so its md5 can never match an installed binary.
+          # rc_tarball_md5 <sha12> -> md5 of the binary inside pi-rc.yml's deploy
+          # artifact for that sha, empty when absent. Same payload rule as ci_md5:
+          # the RC tarball is packaged exactly like ci.yml's (`tar -czf … -C
+          # install .`), so one extractor serves both lanes. Deliberately NOT
+          # pi-rc-buildonly-*: that lane recompiles the same ref separately, so its
+          # md5 can never match an installed binary.
           rc_tarball_md5() {
-            local sha12=$1 dl
+            local sha12=$1 dl dir=/tmp/rc_art
+            rm -rf "$dir"; mkdir -p "$dir"
             dl=$(curl -s -H "$AUTH" "$API/actions/artifacts?name=pi-rc-tarball-$sha12&per_page=50" \
               | jq -r '[.artifacts[]? | select(.expired==false)] | first | .archive_download_url // empty')
             [ -n "$dl" ] || return 0
-            curl -sSL -H "$AUTH" "$dl" -o /tmp/rc.tgz 2>/dev/null || return 0
-            tar -xzf /tmp/rc.tgz -O ./usr/local/bin/240mp 2>/dev/null | md5sum | awk '{print $1}'
+            curl -sSL -H "$AUTH" "$dl" -o "$dir/deploy.zip" 2>/dev/null || return 0
+            bash scripts/pi-probe-anchor.sh "$dir" "rc-tarball pi-rc-tarball-$sha12" \
+              | sed -n 's/^ANCHOR_MD5=//p' | head -1
           }
 
           # ── the requested sha's build (either lane) ───────────────────────────
@@ -734,8 +776,9 @@ jobs:
           ci_md5 "$SHA"
           ART=$(cat /tmp/ci_md5.txt 2>/dev/null)
           if [ -n "$ART" ]; then
-            ART_SRC="ci-push run $CI_RUN"
-            echo "CI artifact md5 for $SHA12: $ART (run $CI_RUN)"
+            ART_SRC=$(cat /tmp/ci_src.txt 2>/dev/null)
+            [ -n "$ART_SRC" ] || ART_SRC="ci-push run $CI_RUN"
+            echo "deploy payload md5 for $SHA12: $ART ($ART_SRC)"
           else
             ART_WHY=$CI_WHY
             ART=$(rc_tarball_md5 "$SHA12")
@@ -765,11 +808,13 @@ jobs:
           else
             ci_md5 "$PREV"
             PREV_MD5=$(cat /tmp/ci_md5.txt 2>/dev/null)
+            PREV_SRC=$(cat /tmp/ci_src.txt 2>/dev/null)
             if [ -n "$PREV_MD5" ]; then
-              echo "CI artifact md5 for official marker $PREV: $PREV_MD5 (run $CI_RUN)"; PREV_SRC="ci-push run $CI_RUN"
+              [ -n "$PREV_SRC" ] || PREV_SRC="ci-push run $CI_RUN"
+              echo "deploy payload md5 for official marker $PREV: $PREV_MD5 ($PREV_SRC)"
             else
               PREV_WHY=$CI_WHY
-              echo "no CI build for official marker $PREV — $PREV_WHY"
+              echo "no deploy payload for official marker $PREV — $PREV_WHY"
             fi
           fi
           echo "PREV_REV=$PREV" >> $GITHUB_ENV
@@ -825,11 +870,11 @@ jobs:
             echo "        official_marker=${PI_REV:-<empty/missing>}  rc_rev=${RC_REV:-<none>}  rc_pr=${RC_PR:-<none>}  rc_md5_marker=${RC_MD5:-<absent>}  rc_restore=${RC_RS:-<none>}"
             echo "        pi_binary_md5=${PI_MD5:-<not found>}"
             if [ -n "${ARTIFACT_MD5:-}" ]; then
-              echo "        expected_build_md5=${ARTIFACT_MD5}  source=${ARTIFACT_SRC:-unknown}"
+              echo "        expected_payload_md5=${ARTIFACT_MD5}  source=${ARTIFACT_SRC:-unknown}"
               if [ -z "${PI_MD5:-}" ]; then
                 echo "        IDENTITY(expected): SKIPPED — installed binary md5 not readable from CI."
               elif [ "$PI_MD5" = "$ARTIFACT_MD5" ]; then
-                echo "        IDENTITY(expected): MATCH — the installed binary IS the $EXP12 build."
+                echo "        IDENTITY(expected): MATCH — the installed binary IS the deploy payload of the $EXP12 build."
               else
                 if [ "$LANE" = "RC" ]; then
                   echo "        IDENTITY(expected): MISMATCH — the installed binary is NOT the $EXP12 build. Expected under lane=RC: the Pi runs the PR #${RC_PR:-?} head build $RC12, and the official/expected build is not installed."
@@ -838,7 +883,7 @@ jobs:
                 fi
               fi
             else
-              echo "        expected_build_md5=<none>"
+              echo "        expected_payload_md5=<none>"
               echo "        IDENTITY(expected): SKIPPED — no build exists for $EXP12: ${ARTIFACT_WHY:-no CI artifact and no pi-rc-tarball artifact for that sha}."
             fi
             if [ "$LANE" = "RC" ]; then
@@ -864,15 +909,15 @@ jobs:
                 echo "        IDENTITY(self): SKIPPED — lane=RC rev $RC12 but no .240mp-rc-deployed-md5: this RC was deployed by the pre-md5 pi-rc.yml, so its binary is UNVERIFIED, not drift (.hermes.md). The next RC deploy archives pi-rc-tarball-$RC12 and this becomes provable."
               fi
             else
-              echo "        deployed_rev=${PREV_REV:-<unknown>}  deployed_build_md5=${PREV_MD5:-<unavailable>}  source=${PREV_SRC:-none}"
+              echo "        deployed_rev=${PREV_REV:-<unknown>}  deployed_payload_md5=${PREV_MD5:-<unavailable>}  source=${PREV_SRC:-none}"
               if [ -n "${PI_MD5:-}" ] && [ -n "${PREV_MD5:-}" ]; then
                 if [ "$PI_MD5" = "$PREV_MD5" ]; then
-                  echo "        IDENTITY(self): MATCH — deployed binary is byte-identical to the CI artifact of its own rev ${PREV_REV}."
+                  echo "        IDENTITY(self): MATCH — deployed binary is byte-identical to its own rev's deploy payload (tarball-linux-arm64), which is the file the deploy installed."
                 else
-                  echo "        IDENTITY(self): MISMATCH — deployed binary differs from its own rev's CI artifact."
+                  echo "        IDENTITY(self): MISMATCH — deployed binary differs from its own rev's deploy payload."
                 fi
               else
-                echo "        IDENTITY(self): SKIPPED — ${PREV_WHY:-no CI artifact for the official marker rev — expired, or no CI push run for it}."
+                echo "        IDENTITY(self): SKIPPED — ${PREV_WHY:-no deploy payload for the official marker rev — expired, or no CI push run for it}."
               fi
             fi
             echo
@@ -1037,12 +1082,12 @@ jobs:
             elif [ -n "$CB" ] && [ "$CB" != "<none>" ] && [ -n "${PREV_MD5:-}" ]; then
               if [ "$CB" != "$PREV_MD5" ]; then
                 DRIFT_WHY="$DRIFT_WHY binary_md5_mismatch"
-                echo "CANARY-DETAIL: deployed binary md5 $CB is NOT the CI artifact md5 $PREV_MD5 for rev ${PREV_REV:-unknown} — the Pi is running something CI never produced."
+                echo "CANARY-DETAIL: deployed binary md5 $CB is NOT the deploy payload md5 $PREV_MD5 for rev ${PREV_REV:-unknown} — the Pi is running something the deploy lane never shipped."
               else
-                echo "CANARY-DETAIL: deployed binary md5 $CB == CI artifact for rev ${PREV_REV:-unknown} (identity verified)."
+                echo "CANARY-DETAIL: deployed binary md5 $CB == deploy payload (tarball-linux-arm64) for rev ${PREV_REV:-unknown} (identity verified)."
               fi
             else
-              echo "CANARY-WARN: identity SKIPPED — no CI artifact available for the official marker's rev (${PREV_WHY:-expired, or no CI push run for it}). state=$STATE then means 'no drift detected', NOT 'byte-identical proven'."
+              echo "CANARY-WARN: identity SKIPPED — no deploy payload available for the official marker's rev (${PREV_WHY:-expired, or no CI push run for it}). state=$STATE then means 'no drift detected', NOT 'byte-identical proven'."
             fi
             if [ "$SVC" != "active" ]; then DRIFT_WHY="$DRIFT_WHY service=$SVC"; fi
             if [ "$MIX" = "none" ]; then DRIFT_WHY="$DRIFT_WHY mixer=none"; fi
@@ -1070,8 +1115,8 @@ jobs:
             echo '```'
             echo "- expected sha: \`$EXP\` (source ${EXPECTED_SHA_SRC:-unknown})"
             echo "- lane: \`$LANE\`  official marker: \`${PREV_REV:-unknown}\`  rc rev: \`${RC12}\`  rc pr: \`#${RC_PR}\`"
-            echo "- expected build md5: \`${ARTIFACT_MD5:-none}\` (${ARTIFACT_SRC:-no build for this sha: ${ARTIFACT_WHY:-unknown}})"
-            echo "- official build md5: \`${PREV_MD5:-none}\` (${PREV_SRC:-${PREV_WHY:-none}})"
+            echo "- expected deploy-payload md5: \`${ARTIFACT_MD5:-none}\` (${ARTIFACT_SRC:-no build for this sha: ${ARTIFACT_WHY:-unknown}})"
+            echo "- official deploy-payload md5: \`${PREV_MD5:-none}\` (${PREV_SRC:-${PREV_WHY:-none}})"
             echo "- canary: \`CANARY: state=$STATE rev=$REV12 rev_marker=$REVM service=$SVC mixer=$MIX control=$CTL ci_audio=$CIA lane=$LANE rc_rev=$RC12 rc_pr=$RC_PR rc_md5=$RCM\`"
             if [ -n "$DRIFT_WHY" ]; then echo "- drift:${DRIFT_WHY}"; fi
           } >> $GITHUB_STEP_SUMMARY

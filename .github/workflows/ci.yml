@@ -41,7 +41,11 @@ jobs:
 
       # W7: -12.6% deploy-binary size on arm64, no code or runtime change.
       # The tarball is the deploy payload, so both sides of the md5 gate see
-      # the same stripped bytes.
+      # the same stripped bytes: pi-probe.yml's FACT 1 anchors on the binary
+      # inside tarball-linux-arm64 (scripts/pi-probe-anchor.sh), NOT on the
+      # 240mp-linux-arm64 artifact uploaded below, which is build/240mp from
+      # BEFORE this strip (card t_94a6d193 — hashing it read every correct
+      # deploy as state=DRIFT).
       - name: Strip deploy binary
         run: strip --strip-unneeded "${GITHUB_WORKSPACE}/install/usr/local/bin/240mp"
 

@@ -413,6 +413,20 @@ if(BUILD_TESTS)
     add_test(NAME pi-rc-decide COMMAND bash
         ${CMAKE_CURRENT_SOURCE_DIR}/scripts/pi-rc-decide-test.sh)
 
+    # pi-probe FACT 1 anchor regression (card t_94a6d193): the probe's md5 anchor must
+    # come from the deploy payload (tarball-linux-arm64 / pi-rc-tarball-<sha12>), never
+    # from ci.yml's pre-strip `240mp-linux-arm64` build. Pins the exact bug that made
+    # every correct beta deploy report state=DRIFT.
+    add_test(NAME pi-probe-anchor COMMAND bash
+        ${CMAKE_CURRENT_SOURCE_DIR}/scripts/pi-probe-anchor-test.sh)
+
+    # pi-probe FACT 1 verdict regression (card t_94a6d193): runs the SHIPPED workflow
+    # steps ("Resolve builds and deployed identity" + "Verdict and summary") against a
+    # real probe capture, asserting a known-good deploy yields state=OK, a pre-strip
+    # binary yields state=DRIFT, and an expired payload yields SKIPPED rather than DRIFT.
+    add_test(NAME pi-probe-verdict COMMAND bash
+        ${CMAKE_CURRENT_SOURCE_DIR}/scripts/pi-probe-verdict-test.sh)
+
     # Recently-played / playlist-position bookkeeping (pure logic, no QObject).
     # Lives beside the RetroArch tests because it is the same module's state, but
     # as its own target so it cannot be broken by anything that needs a display.
