@@ -1,0 +1,31 @@
+name: Contract
+
+# The operating contract is policy only if something checks it. This lane is
+# what stops .hermes.md from drifting back into a 400-line ruling log that
+# names workflows, flags and files that no longer exist.
+on:
+  push:
+    paths:
+      - '.hermes.md'
+      - 'scripts/check-contract.sh'
+      - '.github/workflows/contract.yml'
+  pull_request:
+    paths:
+      - '.hermes.md'
+      - 'scripts/check-contract.sh'
+      - '.github/workflows/contract.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: Contract matches the repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4.2.2
+
+      - name: No retired entry points, every named path exists
+        run: bash scripts/check-contract.sh
