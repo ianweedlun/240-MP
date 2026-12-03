@@ -28,6 +28,7 @@ FocusScope {
 
     // Header
     AppBar {
+        iconSource: "../../assets/images/logo.svg"
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.topMargin: root.sh * 0.125 //60
@@ -59,7 +60,7 @@ FocusScope {
         }
     }
 
-    ListView {
+    RowTrackingListView {
         id: menuList;
         model: [];
         anchors.top: parent.top
@@ -68,8 +69,12 @@ FocusScope {
         anchors.leftMargin: root.sw * 0.115625 //74
         width: root.sw * 0.76875 //492
         height: root.sh * 0.525 //252
+        // Two rows of offscreen delegates keep a navigation key from
+        // constructing items on the frame the key lands.
+        cacheBuffer: root.sh * 0.1166667 // 56 px = two 28 px rows
         clip: true;
         focus: true;
+
 
         delegate: Item {
             width: menuList.width;

@@ -28,22 +28,25 @@ FocusScope {
     property int  screenTimeMs: 10000
 
     property bool twelveHour: false
+    // IPC failure is control-only — mpv keeps playing. Shown as one transient
+    // status-bar row rather than ejecting the user into the Setup screen.
+    property string musicStatusLine: ""
 
-    focus: true
+    readonly property bool isPreview: !!(navParams && navParams.previewMode)
+    readonly property string wxModuleId:
+        (navParams && navParams.moduleId) ? navParams.moduleId
+        : (typeof moduleRoot !== "undefined" && moduleRoot ? moduleRoot.moduleId : "com.240mp.weather")
+
+    focus: !isPreview
 
     Component.onCompleted: {
         var cfg = appCore.get_settings()
-        var mod = (cfg.modules && cfg.modules[moduleRoot.moduleId]) || {}
+        var mod = (cfg.modules && cfg.modules[wxModuleId]) || {}
         twelveHour = (mod.hours_format || "24-hour").indexOf("12") === 0
         // parseInt stops at the space, so "30 SEC" -> 30.
         screenTimeMs = (parseInt(mod.screen_time || "10") || 10) * 1000
 
-        // Suppress the screen saver for as long as this view is up. The module
-        // IS a screen saver — a rotating display you leave running — so letting
-        // the saver paint over it would be actively wrong. The flag is
-        // mpv-named because playback was its first user; it is the app's
-        // general "something is already owning the screen" signal.
-        idleTracker.mpvActive = true
+        if (!isPreview && idleTracker) idleTracker.mpvActive = true
 
         // Absent means enabled, matching MultiSelectSettings.qml, which defaults
         // an option to true when config has no entry for it.
@@ -51,9 +54,15 @@ FocusScope {
         rebuildRing()
 
         weatherBackend.start()
-        // No-op when the Music setting is off, so the view doesn't have to read
-        // the setting a second time.
-        weatherBackend.startMusic()
+        if (!isPreview) {
+            // No-op when the Music setting is off, so the view doesn't have to read
+            // the setting a second time.
+            weatherBackend.startMusic()
+
+            // No per-module volume keys any more (#34): InputManager routes them
+            // to the app-wide VolumeManager, so QML never has to see them here.
+            inputManager.setInterceptMediaKeys(false)
+        }
     }
 
     property var chosenDisplays: ({})
@@ -81,9 +90,13 @@ FocusScope {
     }
 
     Component.onDestruction: {
-        if (idleTracker) {
-            idleTracker.mpvActive = false
-            idleTracker.resetActivity()
+        if (!isPreview) {
+            if (idleTracker) {
+                idleTracker.mpvActive = false
+                idleTracker.resetActivity()
+            }
+            // Restore media key interception for mpv playback.
+            inputManager.setInterceptMediaKeys(true)
         }
     }
 
@@ -126,6 +139,13 @@ FocusScope {
         onTriggered: weatherRoot.advance(1)
     }
 
+    // Failure is one-shot per music start; clear the row after a short read.
+    Timer {
+        id: musicStatusClear
+        interval: 5000
+        onTriggered: weatherRoot.musicStatusLine = ""
+    }
+
     Connections {
         target: weatherBackend
         function onLocationError(reason) {
@@ -137,6 +157,12 @@ FocusScope {
             // missing" would be absurd.
             weatherBackend.stopMusic()
             weatherRoot.replaceWith("Setup.qml", { reason: reason })
+        }
+        function onMusicIpcFailed(reason) {
+            // Not locationError: that swaps to Setup and stops music. Here the
+            // audio is fine and only IPC control (duck/pause/volume) is gone.
+            weatherRoot.musicStatusLine = "MUSIC CONTROLS UNAVAILABLE — " + reason
+            musicStatusClear.restart()
         }
     }
 
@@ -204,18 +230,15 @@ FocusScope {
 
         utcOffsetSeconds: weatherBackend.utcOffsetSeconds
         twelveHour: weatherRoot.twelveHour
-        lines: {
-            var c = weatherBackend.current
-            if (!weatherBackend.hasData) return []
-            return [
-                weatherBackend.locationName,
-                "CURRENTLY: " + c.condition + " " + c.temperature,
-                "HUMIDITY: " + c.humidity,
-                "DEWPOINT: " + c.dewPoint,
-                "PRESSURE: " + c.pressure,
-                "WIND: " + c.wind,
-                "VISIBILITY: " + c.visibility
-            ]
-        }
+        // Ticker lines empty by design: current-conditions data is rendered
+        // once, fully, by the active screen (CurrentConditions.qml). The module
+        // used to feed the status-bar ticker this whole row set, which
+        // duplicated the screen's rows (a rotating DEWPOINT under a static
+        // DEWPOINT) and drew the rotating line through the footer area.
+        // Status bar keeps its one fixed row: location-local date + clock.
+        // One exception: a music-IPC failure adds a single transient line so
+        // the user knows duck/pause/volume control is unavailable. Audio is
+        // still playing, so the wording deliberately does not say otherwise.
+        lines: musicStatusLine.length > 0 ? [musicStatusLine] : []
     }
 }

@@ -1,6 +1,8 @@
 #include "JellyfinBackend.h"
+#include "util/JsonStateFile.h"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkRequest>
@@ -46,6 +48,9 @@ JellyfinBackend::JellyfinBackend(const QString &appRoot, const QString &dataRoot
 {
     loadAuthState();
     if (m_deviceId.isEmpty()) {
+        // A corrupt read never mints here: loadAuthState() recovers the old
+        // device id from the quarantined bytes when one is present. This only
+        // covers first run, or a file with no recoverable device id at all.
         m_deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     }
 }
@@ -62,28 +67,53 @@ QString JellyfinBackend::normalizeServerUrl(const QString &url) {
 }
 
 void JellyfinBackend::loadAuthState() {
-    QFile f(m_dataRoot + "/jellyfin_auth.json");
-    if (!f.open(QIODevice::ReadOnly))
-        return;
+    const QString path = m_dataRoot + "/jellyfin_auth.json";
+    const jsonstate::LoadResult loaded = jsonstate::load(path);
 
-    QJsonParseError err;
-    QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject())
+    if (loaded.status == jsonstate::Status::Missing) {
+        // First run. No bytes to quarantine and no state to preserve; the
+        // constructor mints the device id.
         return;
-
-    QJsonObject auth = doc.object();
-    m_serverUrl  = normalizeServerUrl(auth["serverUrl"].toString());
-    m_accessToken = auth["accessToken"].toString();
-    m_userId     = auth["userId"].toString();
-    m_userName   = auth["userName"].toString();
-    m_serverName = auth["serverName"].toString();
-    m_deviceId   = auth["deviceId"].toString();
-    if (m_deviceId.isEmpty()) {
-        m_deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     }
+
+    if (loaded.status == jsonstate::Status::Valid) {
+        const QJsonObject &auth = loaded.object;
+        m_serverUrl  = normalizeServerUrl(auth["serverUrl"].toString());
+        m_accessToken = auth["accessToken"].toString();
+        m_userId     = auth["userId"].toString();
+        m_userName   = auth["userName"].toString();
+        m_serverName = auth["serverName"].toString();
+        m_deviceId   = auth["deviceId"].toString();
+        if (m_deviceId.isEmpty()) {
+            // Clean parse with no device id: a fresh identity is safe here.
+            m_deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        }
+        return;
+    }
+
+    // Parse error, non-object, or unreadable. The helper has already moved any
+    // corrupt raw bytes to <file>.corrupt, so a routine save below cannot
+    // overwrite them. Keep the device id so the server still recognises this
+    // install after the user re-authenticates, and never mint a replacement
+    // QUuid for a corrupt read.
+    m_authStateCorrupt = true;
+    m_deviceId = jsonstate::recoverStringField(loaded.raw, "deviceId");
+    qWarning("[JellyfinBackend] Auth state %s; %s; re-authentication required",
+             qPrintable(jsonstate::statusText(loaded.status)),
+             qPrintable(loaded.quarantined()
+                            ? QStringLiteral("preserved at ") + loaded.quarantinePath
+                            : loaded.errorString));
 }
 
-void JellyfinBackend::saveAuthState() {
+void JellyfinBackend::saveAuthState(AuthSaveMode mode) {
+    const QString path = m_dataRoot + "/jellyfin_auth.json";
+    const bool userInitiated = mode == AuthSaveMode::AfterUserAuth;
+
+    if (!userInitiated && m_authStateCorrupt) {
+        qWarning("[JellyfinBackend] Routine auth save refused while state is quarantined; re-authentication required");
+        return;
+    }
+
     QJsonObject auth;
     auth["serverUrl"]   = m_serverUrl;
     auth["accessToken"] = m_accessToken;
@@ -92,14 +122,25 @@ void JellyfinBackend::saveAuthState() {
     auth["serverName"]  = m_serverName;
     auth["deviceId"]    = m_deviceId;
 
-    QFile f(m_dataRoot + "/jellyfin_auth.json");
-    if (!f.open(QIODevice::WriteOnly)) {
-        qWarning("[JellyfinBackend] Could not write jellyfin_auth.json: %s", qPrintable(f.errorString()));
+    const jsonstate::SaveResult result = jsonstate::save(
+        path, auth,
+        userInitiated ? jsonstate::SaveMode::Explicit : jsonstate::SaveMode::Routine);
+    if (!result.ok) {
+        qWarning("[JellyfinBackend] Could not write jellyfin_auth.json: %s",
+                 qPrintable(result.errorString));
         return;
     }
-    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-    f.write(QJsonDocument(auth).toJson(QJsonDocument::Indented));
-    f.close();
+
+    if (userInitiated) {
+        // Successful re-auth supersedes the old incident. Clear the marker so
+        // later routine saves are not refused forever by a stale quarantine.
+        m_authStateCorrupt = false;
+        const QString marker = jsonstate::quarantinePathFor(path);
+        if (QFileInfo::exists(marker) && !QFile::remove(marker)) {
+            qWarning("[JellyfinBackend] Could not clear stale auth quarantine marker: %s",
+                     qPrintable(marker));
+        }
+    }
 }
 
 void JellyfinBackend::clearAuthState() {
@@ -111,12 +152,17 @@ void JellyfinBackend::clearAuthState() {
     m_currentPlaySessionId.clear();
     // Sign out will wipe the auth file as the device is removed from access
     // on the server end as well. This will generate a fresh deviceId so any
-    // in-session re-login / QuickConnect creates one that will be synced with the 
+    // in-session re-login / QuickConnect creates one that will be synced with the
     // new device we give access to on the server and it will persist until either
     // the user signs out or manually de-auths the device from the server end.
     // saveAuthState() will recreate the file on the next successful login.
     m_deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    QFile::remove(m_dataRoot + "/jellyfin_auth.json");
+    const QString path = m_dataRoot + "/jellyfin_auth.json";
+    QFile::remove(path);
+    // A logout also resolves any earlier quarantine: there is no old state
+    // left to protect, and leaving the marker would block future saves.
+    m_authStateCorrupt = false;
+    QFile::remove(jsonstate::quarantinePathFor(path));
 }
 
 // ---------------------------------------------------------------------------
@@ -124,23 +170,42 @@ void JellyfinBackend::clearAuthState() {
 // ---------------------------------------------------------------------------
 
 QJsonObject JellyfinBackend::loadConfig() const {
-    QFile f(m_dataRoot + "/config.json");
-    if (f.open(QIODevice::ReadOnly)) {
-        QJsonParseError err;
-        QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-        if (err.error == QJsonParseError::NoError && doc.isObject())
-            return doc.object();
+    const QString path = m_dataRoot + "/config.json";
+    const jsonstate::LoadResult loaded = jsonstate::load(path);
+
+    if (loaded.status == jsonstate::Status::Missing) {
+        // First run: an empty config is legitimate and is not quarantined.
+        return {};
     }
+    if (loaded.status == jsonstate::Status::Valid) {
+        // Clean JSON, including a valid empty object. saveConfig() still
+        // refuses to write an empty object back over a corrupt state.
+        return loaded.object;
+    }
+
+    // ParseError / NotObject are quarantined by the helper before it returns;
+    // ReadError leaves the unreadable file alone. In both cases the empty
+    // result is only a safe placeholder for readers, never a save source.
+    qWarning("[JellyfinBackend] Config state %s; %s; refusing to rewrite config",
+             qPrintable(jsonstate::statusText(loaded.status)),
+             qPrintable(loaded.quarantined()
+                            ? QStringLiteral("preserved at ") + loaded.quarantinePath
+                            : loaded.errorString));
     return {};
 }
 
 void JellyfinBackend::saveConfig(const QJsonObject &cfg) const {
-    QFile f(m_dataRoot + "/config.json");
-    if (!f.open(QIODevice::WriteOnly)) {
-        qWarning("[JellyfinBackend] Could not write config.json: %s", qPrintable(f.errorString()));
+    if (cfg.isEmpty()) {
+        qWarning("[JellyfinBackend] Refusing to write config.json from an empty parse");
         return;
     }
-    f.write(QJsonDocument(cfg).toJson(QJsonDocument::Indented));
+
+    const QString path = m_dataRoot + "/config.json";
+    const jsonstate::SaveResult result = jsonstate::save(path, cfg);
+    if (!result.ok) {
+        qWarning("[JellyfinBackend] Could not write config.json: %s",
+                 qPrintable(result.errorString));
+    }
 }
 
 QJsonObject JellyfinBackend::moduleConfig() const {
@@ -172,6 +237,9 @@ int JellyfinBackend::videoQualityMaxHeight() const {
 QNetworkRequest JellyfinBackend::jellyfinRequest(const QUrl &url) const {
     QNetworkRequest req(url);
     req.setRawHeader("Accept", "application/json");
+    // Idle-reset transfer timeout: a body that keeps progressing is fine, but
+    // a server that stops sending mid-response must not hang the library view.
+    req.setTransferTimeout(5000);
     req.setRawHeader("Authorization", authHeaderValue(m_accessToken, m_deviceId).toLatin1());
     return req;
 }
@@ -234,6 +302,11 @@ QString JellyfinBackend::get_user_name() {
 }
 
 QString JellyfinBackend::get_auth_state() {
+    // Anything other than "authed" routes QML to Auth.qml. Naming the reason
+    // makes the quarantine a clear re-authentication requirement in telemetry
+    // and to the module-status gates, without claiming a valid session.
+    if (m_authStateCorrupt)
+        return QStringLiteral("reauth-required");
     return has_auth() ? QStringLiteral("authed") : QStringLiteral("none");
 }
 
@@ -453,13 +526,15 @@ void JellyfinBackend::quick_connect_authenticate(const QString &secret) {
                     QString name = infoData["ServerName"].toString();
                     if (!name.isEmpty()) {
                         m_serverName = name;
-                        saveAuthState();
+                        saveAuthState(AuthSaveMode::AfterUserAuth);
                     }
                 }
             });
         }
 
-        saveAuthState();
+        // User-initiated, successful Quick Connect: the only path allowed to
+        // replace a quarantined auth file with fresh state.
+        saveAuthState(AuthSaveMode::AfterUserAuth);
 
         QJsonObject cfg = loadConfig();
         QJsonObject modules = cfg["modules"].toObject();
@@ -546,6 +621,20 @@ QVariantMap JellyfinBackend::formatItem(const QJsonObject &item) const {
     QVariantList genres;
     for (const QJsonValue &v : item["Genres"].toArray())
         genres.append(v.toVariant());
+    // Jellyfin sends Studios as an array on movies — the movie studio picker
+    // and the "by studio" seed filter both read this.
+    QVariantList studios;
+    for (const QJsonValue &v : item["Studios"].toArray())
+        studios.append(v.toVariant());
+    if (studios.isEmpty() && !item["Studio"].toString().isEmpty())
+        studios << item["Studio"].toString();
+    // The broadcast networks a show aired on, when the server carries them.
+    // The network channel dial offers what the shelves actually have, so this
+    // feeds the presence index; Plex tags no networks and leans on TheTVDB
+    // resolver path instead.
+    QVariantList networks;
+    for (const QJsonValue &v : item["Networks"].toArray())
+        networks.append(v.toVariant());
 
     QVariantMap map;
     map["itemId"]          = item["Id"].toString();
@@ -562,6 +651,8 @@ QVariantMap JellyfinBackend::formatItem(const QJsonObject &item) const {
     map["releaseDate"]    = releaseDate.isEmpty() ? premiereDate : releaseDate;
     map["year"]            = item["ProductionYear"].toVariant();
     map["genres"]          = genres;
+    map["studios"]         = studios;
+    map["networks"]        = networks;
     map["duration"]        = item["RunTimeTicks"].toDouble() / 10000.0;
     map["viewOffset"]      = userData["PlaybackPositionTicks"].toDouble() / 10000.0;
     map["played"]          = userData["Played"].toBool();
@@ -579,7 +670,6 @@ QVariantMap JellyfinBackend::formatItem(const QJsonObject &item) const {
     return map;
 }
 
-
 // ---------------------------------------------------------------------------
 // Browse
 // ---------------------------------------------------------------------------
@@ -592,14 +682,36 @@ void JellyfinBackend::load_libraries() {
 
     QUrl url(m_serverUrl + "/Users/" + m_userId + "/Views");
     auto *reply = jellyfinGet(url);
+    // Bound the body before it is buffered: finished() runs only after the
+    // whole reply is in memory, so the cap has to ride on downloadProgress.
+    static const qint64 kMaxBodyBytes = 64 * 1024 * 1024;
+    static const int kMaxItems = 10000;
+    connect(reply, &QNetworkReply::downloadProgress, this,
+            [this, reply](qint64 received, qint64) {
+                if (received <= kMaxBodyBytes
+                    || reply->property("bodycapRejected").toBool())
+                    return;
+                reply->setProperty("bodycapRejected", true);
+                reply->abort();
+                emit errorOccurred(QStringLiteral("LIBRARY LOAD REJECTED: payload exceeds ")
+                                   + QString::number(kMaxBodyBytes)
+                                   + QLatin1String(" bytes"));
+            });
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
-            emit errorOccurred("LOAD LIBRARIES FAILED: " + reply->errorString());
+            // The abort above already reported its own typed error.
+            if (!reply->property("bodycapRejected").toBool())
+                emit errorOccurred("LOAD LIBRARIES FAILED: " + reply->errorString());
             return;
         }
 
         QJsonArray items = QJsonDocument::fromJson(reply->readAll()).object()["Items"].toArray();
+        if (items.size() > kMaxItems) {
+            emit errorOccurred(QStringLiteral("LIBRARY LOAD REJECTED: item count exceeds ")
+                               + QString::number(kMaxItems));
+            return;
+        }
         // Honour the user's library filter (Settings → Libraries). Empty map ==
         // never configured, so show everything; otherwise hide explicitly-disabled ones.
         QJsonObject libEnabled = moduleConfig()["libraries"].toObject();
@@ -663,7 +775,7 @@ void JellyfinBackend::load_items(const QString &parentId, const QString &include
     // Browse rows only need title/year/overview/played state. Skip the heavy
     // per-item MediaSources/MediaStreams here (now that the list is unbounded) —
     // Item.qml re-fetches full detail via load_item_detail when an item is opened.
-    q.addQueryItem("fields", "Overview,Genres,UserData,SortName");
+    q.addQueryItem("fields", "Overview,Genres,Studios,Networks,UserData,SortName");
     if (!includeTypes.isEmpty())
         q.addQueryItem("includeItemTypes", includeTypes);
     if (!sortBy.isEmpty()) {
@@ -699,7 +811,7 @@ void JellyfinBackend::load_item_detail(const QString &itemId) {
 
     QUrl url(m_serverUrl + "/Users/" + m_userId + "/Items/" + itemId);
     QUrlQuery q;
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,Networks,UserData");
     url.setQuery(q);
 
     auto *reply = jellyfinGet(url);
@@ -727,7 +839,7 @@ void JellyfinBackend::load_children(const QString &itemId) {
     q.addQueryItem("recursive", "false");
     q.addQueryItem("includeItemTypes", "Season,Episode");
     q.addQueryItem("limit", "500");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,Networks,UserData");
     q.addQueryItem("sortBy", "SortName");
     q.addQueryItem("sortOrder", "Ascending");
     url.setQuery(q);
@@ -764,7 +876,7 @@ void JellyfinBackend::load_boxset_children(const QString &parentId) {
     QUrlQuery q;
     q.addQueryItem("parentId", parentId);
     q.addQueryItem("recursive", "false");
-    q.addQueryItem("fields", "Overview,Genres,UserData,ChildCount,ReleaseDate,PremiereDate,SortName");
+    q.addQueryItem("fields", "Overview,Genres,Studios,UserData,ChildCount,ReleaseDate,PremiereDate,SortName");
     q.addQueryItem("sortBy", "SortName");
     q.addQueryItem("sortOrder", "Ascending");
     url.setQuery(q);
@@ -799,7 +911,7 @@ void JellyfinBackend::load_folder_children(const QString &parentId) {
     QUrlQuery q;
     q.addQueryItem("parentId", parentId);
     q.addQueryItem("recursive", "false");
-    q.addQueryItem("fields", "Overview,Genres,UserData,ChildCount,SortName");
+    q.addQueryItem("fields", "Overview,Genres,Studios,UserData,ChildCount,SortName");
     q.addQueryItem("sortBy", "SortName");
     q.addQueryItem("sortOrder", "Ascending");
     url.setQuery(q);
@@ -869,7 +981,7 @@ void JellyfinBackend::load_episodes(const QString &seriesId, const QString &seas
     QUrlQuery q;
     q.addQueryItem("userId", m_userId);
     q.addQueryItem("seasonId", seasonId);
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,Networks,UserData");
     q.addQueryItem("enableUserData", "true");
     q.addQueryItem("limit", "500");
     q.addQueryItem("sortBy", "AiredEpisodeOrder");
@@ -901,7 +1013,7 @@ void JellyfinBackend::load_continue_watching() {
     QUrl url(m_serverUrl + "/Users/" + m_userId + "/Items/Resume");
     QUrlQuery q;
     q.addQueryItem("limit", "20");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,Networks,UserData");
     url.setQuery(q);
 
     auto *reply = jellyfinGet(url);
@@ -930,7 +1042,7 @@ void JellyfinBackend::load_up_next() {
     QUrlQuery q;
     q.addQueryItem("userId", m_userId);
     q.addQueryItem("limit", "20");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,Networks,UserData");
     q.addQueryItem("enableUserData", "true");
     url.setQuery(q);
 
@@ -962,7 +1074,7 @@ void JellyfinBackend::load_series_next_up(const QString &seriesId) {
     q.addQueryItem("userId", m_userId);
     q.addQueryItem("seriesId", seriesId);
     q.addQueryItem("limit", "1");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,Networks,UserData");
     q.addQueryItem("enableUserData", "true");
     url.setQuery(q);
 
@@ -988,6 +1100,13 @@ void JellyfinBackend::load_series_next_up(const QString &seriesId) {
 void JellyfinBackend::get_playback_url(const QString &itemId, const QString &mediaSourceId,
                                        int audioStreamIndex, int subtitleStreamIndex,
                                        bool forceTranscode) {
+    get_playback_url(itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex,
+                     forceTranscode, int(StreamFlow::None), 0);
+}
+
+void JellyfinBackend::get_playback_url(const QString &itemId, const QString &mediaSourceId,
+                                       int audioStreamIndex, int subtitleStreamIndex,
+                                       bool forceTranscode, int flow, quint64 generation) {
     if (!has_auth()) {
         emit errorOccurred("NOT AUTHENTICATED");
         return;
@@ -1111,7 +1230,7 @@ void JellyfinBackend::get_playback_url(const QString &itemId, const QString &med
     auto *reply = jellyfinPost(url, QJsonDocument(body).toJson(QJsonDocument::Compact));
     // [dev] qDebug("[JellyfinBackend] PlaybackInfo POST %s audio=%d sub=%d bitrate=%d",
     // [dev]        qPrintable(itemId), audioStreamIndex, subtitleStreamIndex, videoQualityBitrate());
-    connect(reply, &QNetworkReply::finished, this, [this, reply, itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex, directPlay]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex, directPlay, flow, generation]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             emit errorOccurred("PLAYBACK INFO FAILED: " + reply->errorString());
@@ -1148,7 +1267,8 @@ void JellyfinBackend::get_playback_url(const QString &itemId, const QString &med
             report_playback_start(itemId, mediaSourceId,
                                   audioStreamIndex >= 0 ? QString::number(audioStreamIndex) : QString(),
                                   subtitleStreamIndex >= 0 ? QString::number(subtitleStreamIndex) : QString());
-            emit streamUrlReady(directUrl);
+            if (flow == int(StreamFlow::None)) emit streamUrlReady(directUrl);
+            else emit streamUrlReadyTagged(directUrl, flow, generation);
             return;
         }
 
@@ -1228,7 +1348,8 @@ void JellyfinBackend::get_playback_url(const QString &itemId, const QString &med
         report_playback_start(itemId, mediaSourceId,
                               audioStreamIndex >= 0 ? QString::number(audioStreamIndex) : QString(),
                               subtitleStreamIndex >= 0 ? QString::number(subtitleStreamIndex) : QString());
-        emit streamUrlReady(fullUrl);
+        if (flow == int(StreamFlow::None)) emit streamUrlReady(fullUrl);
+        else emit streamUrlReadyTagged(fullUrl, flow, generation);
     });
 }
 
@@ -1265,7 +1386,7 @@ void JellyfinBackend::load_next_episode(const QString &currentItemId) {
         QUrl epUrl(m_serverUrl + "/Shows/" + seriesId + "/Episodes");
         QUrlQuery epQ;
         epQ.addQueryItem("userId", m_userId);
-        epQ.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+        epQ.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
         epQ.addQueryItem("enableUserData", "true");
         epQ.addQueryItem("limit", "500");
         epQ.addQueryItem("sortBy", "AiredEpisodeOrder");
@@ -1626,4 +1747,19 @@ void JellyfinBackend::fetchSegments(const QString &itemId) {
 
         emit segmentsReady(itemId, segments);
     });
+}
+
+QString JellyfinBackend::image_url(const QString &itemId, const QString &tag,
+                         int width, int height) const {
+    const QString id = itemId.trimmed();
+    if (id.isEmpty() || m_serverUrl.isEmpty()) return {};
+
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("maxWidth"),  QString::number(qBound(16, width,  1920)));
+    q.addQueryItem(QStringLiteral("maxHeight"), QString::number(qBound(16, height, 1080)));
+    if (!tag.trimmed().isEmpty()) q.addQueryItem(QStringLiteral("tag"), tag.trimmed());
+    if (!m_accessToken.isEmpty())  q.addQueryItem(QStringLiteral("api_key"), m_accessToken);
+
+    return m_serverUrl + QStringLiteral("/Items/") + id
+         + QStringLiteral("/Images/Primary?") + q.query(QUrl::FullyEncoded);
 }

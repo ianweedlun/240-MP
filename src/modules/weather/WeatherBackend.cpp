@@ -1,8 +1,11 @@
 #include "WeatherBackend.h"
+#include "../../util/ConfigFile.h"
+#include "WeatherCodes.h"
 #include "../../util/MpvLocator.h"
 
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QLocalSocket>
 #include <QProcess>
@@ -21,13 +24,51 @@
 #include <QTimeZone>
 #include <QtMath>
 #include <QDebug>
+#include <cmath>
+
+// The WMO/METAR code mapping is shared with the test suite in WeatherCodes.h;
+// pull the names into scope so the call sites read exactly as before.
+using namespace wxcodes;
 
 namespace {
 
 const char *kModuleId   = "com.240mp.weather";
+
+// Upper bound on the Qt read buffer of the background-music IPC socket. mpv
+// acknowledges every command and emits events; without a drain this buffer
+// grows for the whole life of the process (WEATHER-MUSIC-IPC-BUFFER-LEAK-01).
+const qint64 kMusicIpcReadBufferCap = 64 * 1024;
 const char *kForecastUrl = "https://api.open-meteo.com/v1/forecast";
 const char *kGeocodeUrl  = "https://geocoding-api.open-meteo.com/v1/search";
-const char *kNwsPointsUrl = "https://api.weather.gov/points";
+const char *kNwsBaseUrl  = "https://api.weather.gov";
+// Same coordinates, same free API as the forecast call — separate host.
+const char *kAirQualityUrl = "https://air-quality-api.open-meteo.com/v1/air-quality";
+
+// Endpoint overrides for the adversarial loopback suite. Same seam
+// UpdateManager uses for MP240_UPDATE_FEED_URL: unset in production, so the
+// shipped app always talks to the real APIs.
+QString endpointUrl(const char *envName, const char *fallback) {
+    const QString override = qEnvironmentVariable(envName);
+    return override.isEmpty() ? QString::fromLatin1(fallback) : override;
+}
+QString nwsUrl(const QString &suffix) {
+    return endpointUrl("MP240_WEATHER_NWS_URL", kNwsBaseUrl) + suffix;
+}
+
+// Whether the first two comma-separated fields are numbers at all. Used by
+// the LOCATION gate to distinguish a bad coordinate attempt ("nan, nan") from
+// a place name ("Boston, MA") — only the former may be rejected up front.
+bool isNumericPair(const QString &spec, double *lat, double *lon) {
+    const QStringList parts = spec.split(QLatin1Char(','));
+    if (parts.size() < 2) return false;
+    bool okLat = false, okLon = false;
+    const double la = parts.at(0).trimmed().toDouble(&okLat);
+    const double lo = parts.at(1).trimmed().toDouble(&okLon);
+    if (!okLat || !okLon) return false;
+    *lat = la;
+    *lon = lo;
+    return true;
+}
 
 // api.weather.gov answers 403 to requests without a User-Agent, and asks for
 // contact information in it. Qt sends none by default.
@@ -35,6 +76,28 @@ const char *kNwsUserAgent = "240-MP/" APP_VERSION " (https://github.com/anthonyc
 
 // Open-Meteo publishes data roughly every 15 minutes.
 constexpr int kRefreshMs = 10 * 60 * 1000;
+
+// The music IPC peer is mpv, which creates its socket a beat after launch.
+// Keep the early attempts quick, then back off and give up: an unresponsive
+// peer used to be retried every 100 ms for the life of the process.
+constexpr int kMusicIpcMaxAttempts   = 10;
+constexpr int kMusicIpcBaseMs        = 100;
+constexpr int kMusicIpcMaxIntervalMs = 2000;
+constexpr int kMusicIpcDeadlineMs    = 10000;
+
+// Stable vocabulary for musicIpcFailed(reason). Teardown errors never reach
+// here (stopMusic() halts the retry timer before abort()), but keep the mapping
+// total so a new Qt enum value cannot turn into a blank status line.
+QString musicIpcErrorReason(QLocalSocket::LocalSocketError error) {
+    switch (error) {
+    case QLocalSocket::UnknownSocketError:     return QStringLiteral("unknown");
+    case QLocalSocket::ConnectionRefusedError: return QStringLiteral("refused");
+    case QLocalSocket::ServerNotFoundError:    return QStringLiteral("no_server");
+    case QLocalSocket::SocketAccessError:      return QStringLiteral("access");
+    case QLocalSocket::SocketTimeoutError:     return QStringLiteral("timeout");
+    default:                                   return QStringLiteral("socket");
+    }
+}
 
 // Played when the user has no weather_music.txt, so the module sounds right
 // with zero setup. Written the way a user would write them — spaces and all —
@@ -62,235 +125,9 @@ constexpr int    kMaxStations  = 3;
 // model. One cycle plus a margin.
 constexpr qint64 kObsMaxAgeSec = 75 * 60;
 
-// Private extension to WMO 4677, which has no code for a broken deck: it offers
-// four sky states (0–3) where METAR reports five. Codes at 100+ are ours, are
-// never emitted by Open-Meteo, and share the domain so that anything mapping
-// from codes — the planned icons, most of all — needs only one lookup table.
-constexpr int kCodeMostlyCloudy = 103;
-
-// WMO 4677 weather interpretation codes, as short uppercase strings.
-//
-// Note these merge two things a METAR keeps separate: sky condition (CLEAR,
-// OVERCAST) and present weather (RAIN, FOG, THUNDERSTORM). One code, so one
-// condition line — which is what the WeatherStar layout wants anyway.
-QString conditionForCode(int code) {
-    switch (code) {
-    case 0:  return QStringLiteral("CLEAR");
-    case 1:  return QStringLiteral("MAINLY CLEAR");
-    case 2:  return QStringLiteral("PARTLY CLOUDY");
-    case 3:  return QStringLiteral("OVERCAST");
-    case 45: case 48:            return QStringLiteral("FOG");
-    case 51: case 53: case 55:   return QStringLiteral("DRIZZLE");
-    case 56: case 57:            return QStringLiteral("FREEZING DRIZZLE");
-    case 61: case 63: case 65:   return QStringLiteral("RAIN");
-    case 66: case 67:            return QStringLiteral("FREEZING RAIN");
-    case 71: case 73: case 75:   return QStringLiteral("SNOW");
-    case 77:                     return QStringLiteral("SNOW GRAINS");
-    case 80: case 81: case 82:   return QStringLiteral("SHOWERS");
-    case 85: case 86:            return QStringLiteral("SNOW SHOWERS");
-    case 79:                     return QStringLiteral("SLEET");
-    case 89:                     return QStringLiteral("HAIL");
-    case 95:                     return QStringLiteral("THUNDERSTORM");
-    case 96: case 99:            return QStringLiteral("THUNDERSTORM HAIL");
-    case kCodeMostlyCloudy:      return QStringLiteral("MOSTLY CLOUDY");
-    default: break;
-    }
-    return QStringLiteral("UNKNOWN");
-}
-
-// Short forms for the Extended Forecast columns, which are a third of the screen
-// wide. Long single words are the problem — WordWrap can't break "THUNDERSTORM",
-// so it runs into the next column. The original had the same split: full wording
-// on Current Conditions, abbreviations across the three-day columns.
-//
-// These also read as a *forecast* rather than an observation: a clear day ahead
-// is SUNNY, whereas conditions right now are CLEAR. Hence isDay — the Extended
-// Forecast columns always pass true, because a forecast for a whole day is a
-// daytime characterisation by definition, but Other Locations reuses these
-// short forms for *current* conditions in a narrow column and would otherwise
-// call a clear sky SUNNY at three in the morning.
-QString conditionShortForCode(int code, bool isDay) {
-    switch (code) {
-    case 0:                      return isDay ? QStringLiteral("SUNNY")
-                                              : QStringLiteral("CLEAR");
-    case 1:                      return isDay ? QStringLiteral("SUNNY")
-                                              : QStringLiteral("MAINLY CLEAR");
-    case 2:                      return QStringLiteral("PARTLY CLOUDY");  // wraps to two lines
-    case 3:                      return QStringLiteral("CLOUDY");
-    case 45: case 48:            return QStringLiteral("FOG");
-    case 51: case 53: case 55:   return QStringLiteral("DRIZZLE");
-    case 56: case 57:            return QStringLiteral("FRZ DRIZZLE");
-    case 61: case 63: case 65:   return QStringLiteral("RAIN");
-    case 66: case 67:            return QStringLiteral("FRZ RAIN");
-    case 71: case 73: case 75:   return QStringLiteral("SNOW");
-    case 77:                     return QStringLiteral("SNOW");
-    case 80: case 81: case 82:   return QStringLiteral("SHOWERS");
-    case 85: case 86:            return QStringLiteral("SNOW SHOWERS");
-    case 79:                     return QStringLiteral("SLEET");
-    case 89:                     return QStringLiteral("HAIL");
-    case 95: case 96: case 99:   return QStringLiteral("T'STORMS");
-    // Only reachable if a station code ever reaches these columns; the forecast
-    // is Open-Meteo's, which never emits the private band.
-    case kCodeMostlyCloudy:      return QStringLiteral("CLOUDY");
-    default: break;
-    }
-    return QStringLiteral("UNKNOWN");
-}
-
-// Asset name in modules/weather/assets/images/wx/, without the .svg.
-//
-// Named by what the icon depicts rather than by code, because the icon set is
-// far smaller than the code set — 61/63/65 are one rain picture, and three
-// files named for the codes would be three identical assets that drift apart
-// the first time one is edited.
-//
-// Only the four sky states take -day/-night variants: they are the ones with a
-// sun or moon in them. Rain looks the same at midnight.
-//
-// Returns empty for anything unmapped, which the views treat as "draw no icon"
-// rather than rendering a broken image.
-QString iconForCode(int code, bool isDay) {
-    const auto sky = [isDay](const char *base) {
-        return QString::fromLatin1(base) + (isDay ? QStringLiteral("-day")
-                                                  : QStringLiteral("-night"));
-    };
-    switch (code) {
-    case 0:                      return sky("clear");
-    case 1:                      return sky("mainly-clear");
-    case 2:                      return sky("partly-cloudy");
-    case kCodeMostlyCloudy:      return sky("mostly-cloudy");
-    case 3:                      return QStringLiteral("overcast");
-    case 45: case 48:            return QStringLiteral("fog");
-    case 51: case 53: case 55:   return QStringLiteral("drizzle");
-    case 56: case 57:            return QStringLiteral("freezing-drizzle");
-    case 61: case 63: case 65:   return QStringLiteral("rain");
-    case 66: case 67:            return QStringLiteral("freezing-rain");
-    case 71: case 73: case 75:   return QStringLiteral("snow");
-    case 77:                     return QStringLiteral("snow");
-    case 79:                     return QStringLiteral("sleet");
-    case 80: case 81: case 82:   return QStringLiteral("showers");
-    case 85: case 86:            return QStringLiteral("snow-showers");
-    case 89:                     return QStringLiteral("hail");
-    case 95:                     return QStringLiteral("thunderstorm");
-    case 96: case 99:            return QStringLiteral("thunderstorm-hail");
-    default: break;
-    }
-    return {};
-}
-
-// ── METAR → code ─────────────────────────────────────────────────────────────
-//
-// A station reports sky condition and present weather as two independent
-// fields, which is the distinction WMO 4677 throws away. Collapsing them here
-// rather than in the view keeps one code domain for both data sources.
-
-// Cloud amount ordered by how much sky is covered, so the worst layer wins.
-// Plain code order won't do it: the private 103 sorts above 3 numerically but
-// sits below OVERCAST in coverage.
-int skyRank(int code) {
-    switch (code) {
-    case 0:                 return 0;
-    case 1:                 return 1;
-    case 2:                 return 2;
-    case kCodeMostlyCloudy: return 3;
-    case 3:                 return 4;
-    default:                return -1;
-    }
-}
-
-int codeForSky(const QJsonArray &layers) {
-    // No layers at all is a clear sky: METAR omits the group rather than
-    // reporting zero coverage.
-    int best = 0;
-    for (const QJsonValue &v : layers) {
-        const QString amount = v.toObject()[QStringLiteral("amount")].toString();
-        int code = -1;
-        if      (amount == QLatin1String("CLR") || amount == QLatin1String("SKC")) code = 0;
-        else if (amount == QLatin1String("FEW")) code = 1;
-        else if (amount == QLatin1String("SCT")) code = 2;
-        else if (amount == QLatin1String("BKN")) code = kCodeMostlyCloudy;
-        // VV is vertical visibility — the sky is obscured, which from the
-        // ground looks like and is reported as full cover.
-        else if (amount == QLatin1String("OVC") || amount == QLatin1String("VV")) code = 3;
-        if (skyRank(code) > skyRank(best)) best = code;
-    }
-    return best;
-}
-
-// null intensity is moderate — METAR marks only the extremes (-RA, +RA).
-int byIntensity(const QString &intensity, int light, int moderate, int heavy) {
-    if (intensity == QLatin1String("light")) return light;
-    if (intensity == QLatin1String("heavy")) return heavy;
-    return moderate;
-}
-
-// Present weather → code, or -1 when nothing in the group is worth showing and
-// the caller should fall back to sky cover.
-//
-// Note that showers and freezing are `modifier` values rather than distinct
-// `weather` values (SHRA is rain + showers, FZRA is rain + freezing), and that
-// `inVicinity` marks weather near the field but not at it — VC in the raw
-// METAR — which shouldn't be reported as the current condition.
-int codeForPresentWeather(const QJsonArray &pw, double visMetres, bool haveVis) {
-    int best = -1;
-    int bestPriority = -1;
-
-    // A group may list several phenomena (RA BR). Report the most consequential
-    // rather than whichever the station happened to encode first.
-    const auto consider = [&](int code, int priority) {
-        if (code >= 0 && priority > bestPriority) { bestPriority = priority; best = code; }
-    };
-
-    bool hasHail = false;
-    for (const QJsonValue &v : pw) {
-        const QString w = v.toObject()[QStringLiteral("weather")].toString();
-        if (w == QLatin1String("hail") || w == QLatin1String("snow_pellets")) hasHail = true;
-    }
-
-    for (const QJsonValue &v : pw) {
-        const QJsonObject o = v.toObject();
-        if (o[QStringLiteral("inVicinity")].toBool()) continue;
-
-        const QString w   = o[QStringLiteral("weather")].toString();
-        const QString in  = o[QStringLiteral("intensity")].toString();
-        const QString mod = o[QStringLiteral("modifier")].toString();
-        const bool freezing = (mod == QLatin1String("freezing"));
-        const bool showers  = (mod == QLatin1String("showers"));
-
-        if (w == QLatin1String("thunderstorms")) {
-            consider(hasHail ? 96 : 95, 5);
-        } else if (w == QLatin1String("drizzle")) {
-            consider(freezing ? byIntensity(in, 56, 57, 57)
-                              : byIntensity(in, 51, 53, 55),
-                     freezing ? 4 : 2);
-        } else if (w == QLatin1String("rain")) {
-            if (freezing)     consider(byIntensity(in, 66, 67, 67), 4);
-            else if (showers) consider(byIntensity(in, 80, 81, 82), 2);
-            else              consider(byIntensity(in, 61, 63, 65), 2);
-        } else if (w == QLatin1String("snow")) {
-            consider(showers ? byIntensity(in, 85, 86, 86)
-                             : byIntensity(in, 71, 73, 75), 3);
-        } else if (w == QLatin1String("snow_grains")) {
-            consider(77, 3);
-        } else if (w == QLatin1String("ice_pellets")) {
-            consider(79, 3);
-        } else if (w == QLatin1String("hail") || w == QLatin1String("snow_pellets")) {
-            consider(89, 3);
-        } else if (w == QLatin1String("fog")) {
-            consider(freezing ? 48 : 45, 1);
-        } else if (w == QLatin1String("fog_mist")) {
-            // BR covers everything from thin haze to near-zero visibility, and
-            // automated stations report it in any humid air. Calling FOG on a
-            // muggy evening with ten miles of visibility would be its own
-            // version of the bug this exists to fix, so require the visibility
-            // to actually be down before it outranks the sky.
-            if (haveVis && visMetres < 3000.0) consider(45, 1);
-        }
-        // Everything else (haze, smoke, dust, squalls, funnel_cloud…) has no
-        // WMO code this module displays, and defers to the sky condition.
-    }
-    return best;
-}
+// WMO 4677 / METAR code mapping lives in WeatherCodes.h (shared with the test
+// suite). Everything below in this file that used to be a local function now
+// calls wxcodes::*.
 
 // Great-circle distance in km. Used only to reject stations reporting from too
 // far away, so the spherical approximation is far more precision than needed.
@@ -339,6 +176,10 @@ QVariantMap parseObservation(const QJsonObject &props) {
 QNetworkRequest nwsRequest(const QUrl &url) {
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(kNwsUserAgent));
+    // Same idle-reset budget as embyRequest()/jellyfin's request helper: a
+    // server that accepts the connection but never answers must not leave the
+    // weather view waiting for a terminal event forever.
+    req.setTransferTimeout(5000);
     return req;
 }
 
@@ -422,15 +263,7 @@ bool qualifierMatches(const QJsonObject &r, const QString &qualifier) {
 }
 
 // 16-point compass, matching how the original displayed wind.
-QString cardinal(double degrees) {
-    static const char *points[] = {
-        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
-        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"
-    };
-    int idx = int(qRound(degrees / 22.5)) % 16;
-    if (idx < 0) idx += 16;
-    return QString::fromLatin1(points[idx]);
-}
+// (Lives in WeatherCodes.h now — shared with the test suite.)
 
 } // namespace
 
@@ -449,8 +282,9 @@ WeatherBackend::WeatherBackend(const QString &appRoot, const QString &dataRoot,
         fetchOtherObservations();
     });
 
-    // Its own socket name: MpvController uses /240mp-mpv.sock for the player,
-    // and two mpvs sharing one path would hand the wrong process our commands.
+    // Its own socket name: MpvController uses a per-instance
+    // /240mp-mpv-<pid>-<seq>.sock for the player (T2, issue #111), and two mpvs
+    // sharing one path would hand the wrong process our commands.
     m_musicSocketPath = QDir::tempPath() + QStringLiteral("/240mp-weather-music.sock");
 }
 
@@ -467,14 +301,8 @@ QString WeatherBackend::music_file_path() const {
 }
 
 QJsonObject WeatherBackend::loadConfig() const {
-    QFile f(m_dataRoot + QStringLiteral("/config.json"));
-    if (f.open(QIODevice::ReadOnly)) {
-        QJsonParseError err;
-        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-        if (err.error == QJsonParseError::NoError && doc.isObject())
-            return doc.object();
-    }
-    return {};
+    // CFG-01: shared policy reader (was a silent-fallback config.json read).
+    return cfgfile::load(m_dataRoot).doc;
 }
 
 QJsonObject WeatherBackend::moduleConfig() const {
@@ -496,9 +324,17 @@ void WeatherBackend::onSettingChanged(const QString &moduleId, const QString &ke
     // Locations table in the old units while its °C/°F heading — which reads
     // config live — had already flipped.
     if (key == QLatin1String("units") && m_resolved) {
+        // AQ is cached in both scales, so fix the label now instead of leaving
+        // the old scale's number under a newly flipped °F/°C heading.
+        applyAirQuality();
+        emit dataChanged();
         fetchWeather();
         fetchOthers();
     }
+    // LOCATION setting (#37): the picker saves an explicit "lat, lon" spec
+    // under this key; apply it as a rewrite of weather_location.txt.
+    if (key == QLatin1String("location"))
+        applyLocationSetting(value.toString());
 }
 
 void WeatherBackend::getDisplays() {
@@ -508,6 +344,31 @@ void WeatherBackend::getDisplays() {
         QVariantMap{ { "id", "others"   }, { "label", "OTHER LOCATIONS"    } },
         QVariantMap{ { "id", "almanac"  }, { "label", "ALMANAC"            } },
     });
+}
+
+// The LOCATION setting (#37) through the generic settings dispatch.
+void WeatherBackend::setLocation(const QString &spec)
+{
+    applyLocationSetting(spec);
+}
+
+// COMMIT gate for the picker: parseability only — no network.
+bool WeatherBackend::looksLikeCoordinates(const QString &spec) const
+{
+    double lat = 0.0, lon = 0.0;
+    QString label;
+    return WeatherBackend::parseCoordLine(spec, &lat, &lon, &label);
+}
+
+// The picker header reads the file itself, so conf-only edits (names,
+// reordering) show up too.
+QString WeatherBackend::primaryLocationLine() const
+{
+    const QStringList lines = readLocationLines();
+    for (const QString &line : lines) {
+        if (!line.isEmpty() && !line.startsWith(QLatin1Char('#'))) return line;
+    }
+    return lines.isEmpty() ? QString() : lines.first();
 }
 
 void WeatherBackend::emitError(const QString &reason) {
@@ -574,7 +435,22 @@ void WeatherBackend::startMusic() {
                                                           Qt::CaseInsensitive) == 0
                              : setting.toBool(true);
     if (!enabled) return;
-    if (m_music) return;
+    if (m_music) {
+        // QProcess::FailedToStart never emits finished(): a failed spawn (a
+        // dead or missing mpv binary) lands in NotRunning at the next event
+        // loop iteration, not Running, and the pointer would otherwise make
+        // every later startMusic() a no-op via the guard above, killing
+        // background music until restart (WEATHER-MUSIC-SPAWN-FAIL-01).
+        // Release a definitively-not-running process so the next visit can
+        // retry. Only *NotRunning* is the poison class: a Starting process is
+        // on its way to Running, and tearing it down here would regress the
+        // healthy-spawn path.
+        if (m_music->state() == QProcess::NotRunning) {
+            stopMusic();
+        } else {
+            return; // Starting or genuinely running: guard the restart
+        }
+    }
 
     const QStringList tracks = musicPlaylist();
     if (tracks.isEmpty()) return;
@@ -593,7 +469,15 @@ void WeatherBackend::startMusic() {
          << QStringLiteral("--shuffle")
          << QStringLiteral("--no-terminal")
          << QStringLiteral("--really-quiet")
+         // Full volume and no attenuation of its own: the system mixer is the
+         // volume, and a duck is the only thing this process applies.
+         << QStringLiteral("--volume=%1").arg(m_musicDucked ? 0 : 100)
          << QStringLiteral("--input-ipc-server=%1").arg(m_musicSocketPath)
+         // Load media-keys script for volume OSD bar and key handling
+         << QStringLiteral("--script=%1").arg(m_appRoot + "/scripts/mpv-media-keys.lua")
+         // --vo=null creates an OSD surface (so the volume bar renders) but
+         // discards video frames — perfect for audio-only playback with visible OSD.
+         << QStringLiteral("--vo=null")
          // Everything after this is a file, so an entry starting with '-'
          // cannot be mistaken for an option.
          << QStringLiteral("--")
@@ -607,34 +491,201 @@ void WeatherBackend::startMusic() {
         qInfo("[Weather] music process exited");
         stopMusic();
     });
+    // started() fires only when exec actually succeeded. A FailedToStart
+    // spawn (dead/missing binary, ENOENT) never reaches here, so announcing
+    // "music started" from this slot keeps the log honest: it is not printed
+    // for a spawn that failed (WEATHER-MUSIC-SPAWN-FAIL-01). The count is
+    // captured because `tracks` is a local.
+    connect(m_music, &QProcess::started, this,
+            [this, n = static_cast<long long>(tracks.size())]() {
+        qInfo("[Weather] music started — %lld track(s)", n);
+    });
     m_music->start(bin, args);
 
     // mpv creates the socket a beat after launch, so a single connect attempt
-    // loses the race. Same retry shape as MpvController.
+    // loses the race. Retry with backoff, but never indefinitely: a peer that
+    // never listens used to keep this timer hot for the whole process.
     if (!m_musicIpc) {
         m_musicIpc = new QLocalSocket(this);
+        configureIpcReadPolicy(m_musicIpc);
         connect(m_musicIpc, &QLocalSocket::connected, this, [this]() {
             m_musicConnect->stop();
+            // A listener that shows up after the last retry still wins.
+            m_musicIpcAttempts = 0;
+            m_musicIpcExhausted = false;
+            ++m_musicIpcSequence;
+            m_musicApplied = m_musicDucked ? 0.0 : 100.0;
+            applyMusicVolume();
+        });
+        // Count failures rather than timer ticks. The isActive() gate also
+        // suppresses the error abort() emits in stopMusic(): teardown stops
+        // the timer first, so that error belongs to no retry sequence.
+        connect(m_musicIpc, &QLocalSocket::errorOccurred, this,
+                [this](QLocalSocket::LocalSocketError error) {
+            if (!m_musicConnect || !m_musicConnect->isActive()) return;
+
+            ++m_musicIpcAttempts;
+            if (m_musicIpcAttempts >= kMusicIpcMaxAttempts) {
+                failMusicIpc(musicIpcErrorReason(error));
+                return;
+            }
+            // 100 ms x5, then 200/400/800/1600 ms, capped at 2 s.
+            const int step = qMax(0, m_musicIpcAttempts - 5);
+            m_musicConnect->setInterval(qMin(kMusicIpcMaxIntervalMs,
+                                             kMusicIpcBaseMs << qMin(step, 5)));
         });
     }
     if (!m_musicConnect) {
         m_musicConnect = new QTimer(this);
-        m_musicConnect->setInterval(100);
+        m_musicConnect->setInterval(kMusicIpcBaseMs);
         connect(m_musicConnect, &QTimer::timeout, this, [this]() {
+            if (m_musicIpcExhausted) return;
+            // Belt-and-braces for a peer that accepts but leaves us wedged in
+            // ConnectingState, where the state guard below would keep waiting.
+            if (m_musicIpcDeadline.elapsed() > kMusicIpcDeadlineMs) {
+                failMusicIpc(QStringLiteral("timeout"));
+                return;
+            }
             if (m_musicIpc->state() == QLocalSocket::ConnectedState
                 || m_musicIpc->state() == QLocalSocket::ConnectingState)
                 return;
             m_musicIpc->connectToServer(m_musicSocketPath);
         });
     }
+
+    // Every re-arm is a fresh sequence. Without this a second module visit
+    // inherits an exhausted counter and never tries to connect at all.
+    ++m_musicIpcSequence;
+    m_musicIpcAttempts = 0;
+    m_musicIpcExhausted = false;
+    m_musicIpcDeadline.restart();
+    m_musicConnect->setInterval(kMusicIpcBaseMs);
     m_musicConnect->start();
 
-    qInfo("[Weather] music started — %lld track(s)", static_cast<long long>(tracks.size()));
     emit musicStateChanged();
 }
 
-void WeatherBackend::stopMusic() {
+void WeatherBackend::failMusicIpc(const QString &reason) {
+    if (m_musicIpcExhausted) return;
+    m_musicIpcExhausted = true;
     if (m_musicConnect) m_musicConnect->stop();
+
+    qWarning("[Weather] music IPC unavailable after %d attempt(s): %s — "
+             "audio continues, duck/pause/volume control disabled",
+             m_musicIpcAttempts, qPrintable(reason));
+
+    // startMusic() runs from Component.onCompleted; a synchronous emit there is
+    // dropped while the Loader's item is still under construction. Sequence
+    // guards against a queued emit surviving a re-arm or a late connected().
+    const quint64 sequence = m_musicIpcSequence;
+    QTimer::singleShot(0, this, [this, reason, sequence]() {
+        if (m_musicIpcSequence == sequence && m_musicIpcExhausted)
+            emit musicIpcFailed(reason);
+    });
+}
+
+void WeatherBackend::duck_music(bool ducked, int ms) {
+    if (m_musicDucked == ducked) return;
+    m_musicDucked = ducked;
+    startMusicFade(ducked ? 0.0 : 100.0, qMax(0, ms));
+}
+
+void WeatherBackend::startMusicFade(double target, int ms) {
+    m_musicFadeTo = qBound(0.0, target, 100.0);
+
+    if (!m_musicFade) {
+        m_musicFade = new QTimer(this);
+        m_musicFade->setInterval(40);       // smooth enough, cheap enough
+        connect(m_musicFade, &QTimer::timeout, this, [this]() {
+            const double gap = m_musicFadeTo - m_musicApplied;
+            if (qAbs(gap) <= qAbs(m_musicFadeStep) || qFuzzyIsNull(m_musicFadeStep)) {
+                m_musicApplied = m_musicFadeTo;
+                m_musicFade->stop();
+            } else {
+                m_musicApplied += m_musicFadeStep;
+            }
+            applyMusicVolume();
+        });
+    }
+
+    if (ms <= 0) {
+        m_musicFade->stop();
+        m_musicApplied = m_musicFadeTo;
+        applyMusicVolume();
+        return;
+    }
+    const int steps = qMax(1, ms / m_musicFade->interval());
+    m_musicFadeStep = (m_musicFadeTo - m_musicApplied) / steps;
+    m_musicFade->start();
+}
+
+void WeatherBackend::configureIpcReadPolicy(QLocalSocket *socket)
+{
+    if (!socket) return;
+    socket->setReadBufferSize(kMusicIpcReadBufferCap);
+    // Parented to the socket, so the handler goes away with it on teardown.
+    QObject::connect(socket, &QLocalSocket::readyRead, socket, [socket]() {
+        // mpv replies and events are newline-delimited JSON. Every command we
+        // send is fire-and-forget — there is no request_id to correlate — so
+        // consume the lines and discard them. readLine's cap stops one
+        // unterminated line from pinning the buffer; the loop drains to empty.
+        while (socket->bytesAvailable() > 0) {
+            if (socket->readLine(kMusicIpcReadBufferCap).isEmpty())
+                break;
+        }
+    });
+}
+
+void WeatherBackend::applyMusicVolume() {
+    if (!m_music || m_music->state() == QProcess::NotRunning) return;
+    if (!m_musicIpc || m_musicIpc->state() != QLocalSocket::ConnectedState) return;
+
+    // A fade drives one write every 40 ms. Against a peer that stops reading,
+    // QLocalSocket keeps every command in its pending buffer, which grows with
+    // no bound. Cap what we queue: once the pending bytes reach the limit,
+    // remember the newest desired volume instead of queuing another command.
+    // bytesWritten() re-enters this method once the backlog drains, so the
+    // coalesced final value is delivered and later fades keep working.
+    static constexpr qint64 kPendingWriteCap = 64 * 1024;
+
+    const QJsonObject cmd{
+        { QStringLiteral("command"),
+          QJsonArray{ QStringLiteral("set_property"), QStringLiteral("volume"),
+                      qRound(m_musicApplied) } }
+    };
+    const QByteArray payload = QJsonDocument(cmd).toJson(QJsonDocument::Compact) + "\n";
+
+    if (m_musicIpc->bytesToWrite() + payload.size() > kPendingWriteCap) {
+        m_musicVolumeDeferred = true;
+        return;
+    }
+
+    // Connect lazily so this fix stays inside applyMusicVolume() and does not
+    // touch the IPC setup block. The context object keeps the connection
+    // scoped to this backend; it is made once for the socket's lifetime.
+    if (!m_musicWriteDrainConnected) {
+        connect(m_musicIpc, &QLocalSocket::bytesWritten, this, [this](qint64) {
+            if (m_musicVolumeDeferred) applyMusicVolume();
+        });
+        m_musicWriteDrainConnected = true;
+    }
+
+    // Clear before write(): bytesWritten() may be emitted synchronously.
+    m_musicVolumeDeferred = false;
+    m_musicIpc->write(payload);
+}
+
+void WeatherBackend::stopMusic() {
+    // Clear retry state before abort(): the error it emits is teardown noise,
+    // not a failed connect, and the next startMusic() must begin from zero.
+    // Bumping the sequence also drops any failure emit queued for this run.
+    ++m_musicIpcSequence;
+    m_musicIpcAttempts = 0;
+    m_musicIpcExhausted = false;
+    if (m_musicConnect) {
+        m_musicConnect->stop();
+        m_musicConnect->setInterval(kMusicIpcBaseMs);
+    }
     if (m_musicIpc)     m_musicIpc->abort();
 
     if (m_music) {
@@ -642,10 +693,18 @@ void WeatherBackend::stopMusic() {
         m_music = nullptr;          // cleared first: terminate() can re-enter
         p->disconnect(this);        // this slot via the finished signal
         if (p->state() != QProcess::NotRunning) {
+            // Non-blocking teardown: never stall the Qt GUI thread with waitForFinished().
+            connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                    p, [p](int, QProcess::ExitStatus) {
+                        p->deleteLater();
+                    });
             p->terminate();
-            p->waitForFinished(1000);
+            QTimer::singleShot(300, p, [p]() {
+                if (p->state() != QProcess::NotRunning) p->kill();
+            });
+        } else {
+            p->deleteLater();
         }
-        p->deleteLater();
     }
     m_musicPaused = false;
     emit musicStateChanged();
@@ -677,9 +736,6 @@ QStringList WeatherBackend::readListFile(const QString &path) const {
     if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) return lines;
     while (!f.atEnd()) {
         const QString candidate = QString::fromUtf8(f.readLine()).trimmed();
-        // '#' comments exist so the files we tell users to create can document
-        // their own format.
-        if (candidate.isEmpty() || candidate.startsWith(QLatin1Char('#'))) continue;
         lines << candidate;
     }
     return lines;
@@ -704,6 +760,10 @@ bool WeatherBackend::parseCoordLine(const QString &line, double *lat, double *lo
     const double la = parts.at(0).trimmed().toDouble(&okLat);
     const double lo = parts.at(1).trimmed().toDouble(&okLon);
     if (!okLat || !okLon) return false;
+    // QString::toDouble() accepts "nan" and "inf" with ok=true, and NaN slips
+    // through both range comparisons below. Such a line used to be written to
+    // weather_location.txt and requested from the forecast API as latitude=nan.
+    if (!std::isfinite(la) || !std::isfinite(lo)) return false;
     if (la < -90.0 || la > 90.0 || lo < -180.0 || lo > 180.0) return false;
 
     const QString given = parts.mid(2).join(QLatin1Char(',')).trimmed();
@@ -724,8 +784,24 @@ void WeatherBackend::resolveLocation() {
     const QStringList lines = readLocationLines();
     if (lines.isEmpty()) { emitError(QStringLiteral("empty")); return; }
 
-    const QString primary = lines.first();
-    const QStringList others = lines.mid(1);
+    // Find index of first non-comment, non-blank line as primary location.
+    int primaryIdx = -1;
+    for (int i = 0; i < lines.size(); ++i) {
+        if (!lines.at(i).isEmpty() && !lines.at(i).startsWith(QLatin1Char('#'))) {
+            primaryIdx = i;
+            break;
+        }
+    }
+    if (primaryIdx < 0) {
+        emitError(QStringLiteral("invalid_location"));
+        return;
+    }
+    const QString primary = lines.at(primaryIdx);
+    // All other lines (including comments and blanks) become the extras list.
+    QStringList others;
+    for (int i = 0; i < lines.size(); ++i) {
+        if (i != primaryIdx) others << lines.at(i);
+    }
 
     double lat = 0.0, lon = 0.0;
     QString label;
@@ -761,6 +837,113 @@ void WeatherBackend::resolveLocation() {
     });
 }
 
+// Everything cached from a previous point belongs to that point. Called on a
+// LOCATION change before the new resolve starts; the epoch makes replies from
+// the old point harmless even if they land after this function returns.
+void WeatherBackend::retireLocationState() {
+    ++m_locationEpoch;
+    m_stations.clear();
+    m_stationsResolved = false;
+    m_obs.clear();
+    m_obsTime = QDateTime();
+    m_obsStation.clear();
+    m_otherStations.clear();
+    m_otherObs.clear();
+    m_otherObsTime.clear();
+    m_otherRowPoint.clear();
+    m_otherIsDay.clear();
+    m_aqiEu = -1.0;
+    m_aqiUs = -1.0;
+    m_hasData = false;
+    m_current.clear();
+    m_forecast.clear();
+    m_almanac.clear();
+    m_otherLocations.clear();
+}
+
+// Applies the LOCATION setting (#37): the picker composed an explicit
+// "lat, lon" spec, so write it as the new primary line of weather_location.txt
+// — same text the conf edit would have carried, extras kept — then re-resolve
+// through the very same path start() takes. The refresh timer stops first:
+// the re-resolve restarts it, and double-starting would leak a running timer.
+void WeatherBackend::applyLocationSetting(const QString &spec)
+{
+    const QString trimmed = spec.trimmed();
+    if (trimmed.isEmpty()) return;
+    // Reject a coordinate-shaped spec that is not a coordinate: QString's
+    // toDouble() accepts "nan", and range checks alone do not catch it.
+    double probeLat = 0.0, probeLon = 0.0;
+    if (isNumericPair(trimmed, &probeLat, &probeLon)
+        && (!std::isfinite(probeLat) || !std::isfinite(probeLon)
+            || probeLat < -90.0 || probeLat > 90.0
+            || probeLon < -180.0 || probeLon > 180.0)) {
+        qWarning("[Weather] LOCATION rejected: invalid coordinates \"%s\"",
+                 qPrintable(trimmed));
+        emitError(QStringLiteral("invalid_coordinates"));
+        return;
+    }
+
+    QStringList lines = readLocationLines();
+    if (lines.isEmpty())
+        lines << trimmed;
+    else {
+        // Replace the first non-comment, non-blank line (the coordinate line),
+        // preserving any comment or blank lines that appear before it.
+        int coordIdx = -1;
+        for (int i = 0; i < lines.size(); ++i) {
+            if (!lines.at(i).isEmpty() && !lines.at(i).startsWith(QLatin1Char('#'))) {
+                coordIdx = i;
+                break;
+            }
+        }
+        if (coordIdx >= 0) {
+            lines.replace(coordIdx, trimmed);
+        } else {
+            // No existing coordinate line found; prepend the new one.
+            lines.prepend(trimmed);
+        }
+    }
+
+    const QString path = location_file_path();
+    // Crash-safe write: QSaveFile stages the new content in the same
+    // directory and commit() swaps it in atomically. On any failure the
+    // live file stays byte-identical and in-memory location state is not
+    // mutated.
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        qWarning("[Weather] location setting not applied: %s", qPrintable(path));
+        qWarning("[Weather] location setting not applied: %s: %s",
+                 qPrintable(path), qPrintable(file.errorString()));
+        emitError(QStringLiteral("unwritable_location"));
+        return;
+    }
+    const QByteArray data = (lines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+    const qint64 written = file.write(data);
+    if (written != data.size()) {
+        qWarning("[Weather] location write failed on %s (%lld of %lld bytes): %s",
+                 qPrintable(path), static_cast<long long>(written),
+                 static_cast<long long>(data.size()), qPrintable(file.errorString()));
+        file.cancelWriting();
+        emitError(QStringLiteral("unwritable_location"));
+        return;
+    }
+    if (!file.commit()) {
+        qWarning("[Weather] location commit failed on %s: %s",
+                 qPrintable(path), qPrintable(file.errorString()));
+        emitError(QStringLiteral("unwritable_location"));
+        return;
+    }
+qInfo("[Weather] LOCATION set: primary line -> %s", qPrintable(trimmed));
+
+    // Mutate in-memory state only after the write is durably committed.
+    if (m_resolved) {
+        if (m_refresh) m_refresh->stop();
+        m_resolved = false;
+    }
+    retireLocationState();
+    resolveLocation();
+}
+
 // Geocodes one "Name, qualifier, ..." line. Reports failure through `done` with
 // ok=false and the reason in the name argument, so callers decide whether a
 // failure is fatal (the primary location) or just skipped (an extra).
@@ -776,7 +959,7 @@ void WeatherBackend::geocodeLine(const QString &line,
         if (!q.isEmpty()) qualifiers << q;
     }
 
-    QUrl url(QString::fromLatin1(kGeocodeUrl));
+    QUrl url(endpointUrl("MP240_WEATHER_GEOCODE_URL", kGeocodeUrl));
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("name"),     name);
     q.addQueryItem(QStringLiteral("count"),    QStringLiteral("10"));
@@ -881,15 +1064,16 @@ void WeatherBackend::fetchWeather() {
     if (!m_resolved) return;
     const quint64 requestGeneration = ++m_weatherRequestGeneration;
     const bool us = useUsUnits();
+    const quint64 epoch = m_locationEpoch;
 
-    QUrl url(QString::fromLatin1(kForecastUrl));
+    QUrl url(endpointUrl("MP240_WEATHER_FORECAST_URL", kForecastUrl));
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("latitude"),  QString::number(m_lat, 'f', 4));
     q.addQueryItem(QStringLiteral("longitude"), QString::number(m_lon, 'f', 4));
     q.addQueryItem(QStringLiteral("current"),
                    QStringLiteral("temperature_2m,relative_humidity_2m,dew_point_2m,"
                                   "pressure_msl,wind_speed_10m,wind_direction_10m,"
-                                  "visibility,weather_code,is_day"));
+                                  "visibility,weather_code,is_day,uv_index"));
     q.addQueryItem(QStringLiteral("daily"),
                    QStringLiteral("temperature_2m_min,temperature_2m_max,"
                                   "weather_code,sunrise,sunset"));
@@ -902,9 +1086,11 @@ void WeatherBackend::fetchWeather() {
     url.setQuery(q);
 
     QNetworkReply *reply = m_nam->get(QNetworkRequest(url));
-    connect(reply, &QNetworkReply::finished, this, [this, reply, us, requestGeneration]() {
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, us, requestGeneration, epoch]() {
         reply->deleteLater();
         if (requestGeneration != m_weatherRequestGeneration) return;
+        if (epoch != m_locationEpoch) return;
         if (reply->error() != QNetworkReply::NoError) {
             qWarning("[Weather] fetch failed: %s", qPrintable(reply->errorString()));
             emit fetchError(reply->errorString());
@@ -920,10 +1106,10 @@ void WeatherBackend::fetchWeather() {
 
         m_utcOffset = root["utc_offset_seconds"].toInt();
 
-        const double windSpeed = cur["wind_speed_10m"].toDouble();
+        const double windSpeed = netNumber(cur, QLatin1String("wind_speed_10m"));
         // Visibility is always metres regardless of the unit parameters, so it
         // is the one field converted by hand.
-        const double visMetres  = cur["visibility"].toDouble();
+        const double visMetres  = netNumber(cur, QLatin1String("visibility"));
 
         // Only Open-Meteo knows whether the sun is up — a station reports sky
         // and weather, not daylight — so this is cached for the observation
@@ -937,18 +1123,24 @@ void WeatherBackend::fetchWeather() {
         // mapping from the code has a single field to read.
         m["conditionCode"] = code;
         m["iconName"]      = iconForCode(code, m_isDay);
-        m["temperature"] = QString::number(qRound(cur["temperature_2m"].toDouble())) + QStringLiteral("°");
-        m["humidity"]    = QString::number(qRound(cur["relative_humidity_2m"].toDouble())) + QStringLiteral("%");
-        m["dewPoint"]    = QString::number(qRound(cur["dew_point_2m"].toDouble())) + QStringLiteral("°");
+        m["temperature"] = QString::number(netRound(cur, QLatin1String("temperature_2m"), -100.0, 100.0)) + QStringLiteral("°");
+        m["humidity"]    = QString::number(netRound(cur, QLatin1String("relative_humidity_2m"), 0.0, 100.0)) + QStringLiteral("%");
+        m["dewPoint"]    = QString::number(netRound(cur, QLatin1String("dew_point_2m"), -100.0, 100.0)) + QStringLiteral("°");
         m["pressure"]    = us
             ? QString::number(cur["pressure_msl"].toDouble() * 0.0295299830714, 'f', 2)
+              + QStringLiteral(" INHG")
             : QString::number(cur["pressure_msl"].toDouble(), 'f', 1) + QStringLiteral(" MB");
         m["wind"] = QStringLiteral("%1 %2")
-                        .arg(cardinal(cur["wind_direction_10m"].toDouble()))
-                        .arg(qRound(windSpeed));
+                        .arg(cardinal(netNumber(cur, QLatin1String("wind_direction_10m"))))
+                        .arg(boundedRound(windSpeed, -200.0, 600.0));
         m["visibility"] = us
-            ? QString::number(qRound(visMetres / 1609.344)) + QStringLiteral(" MI.")
-            : QString::number(qRound(visMetres / 1000.0))   + QStringLiteral(" KM");
+            ? QString::number(boundedRound(visMetres / 1609.344, 0.0, 100.0)) + QStringLiteral(" MI.")
+            : QString::number(boundedRound(visMetres / 1000.0, 0.0, 200.0))   + QStringLiteral(" KM");
+        if (cur.contains(QStringLiteral("uv_index"))) {
+            const int uv = netRound(cur, QLatin1String("uv_index"), 0.0, 20.0);
+            m["uvIndex"] = QString::number(uv) + QStringLiteral(" ")
+                         + uvCategory(netNumber(cur, QLatin1String("uv_index")));
+        }
 
         m_current = m;
         // m_current has just been rebuilt from scratch, so any station values
@@ -956,11 +1148,13 @@ void WeatherBackend::fetchWeather() {
         // where the observation lands — the two requests are concurrent and
         // either can be the one that finishes last.
         applyObservation();
+        applyAirQuality();
         buildForecast(root["daily"].toObject());
         buildAlmanac(root["daily"].toObject());
         m_hasData = true;
         emit dataChanged();
     });
+    fetchAirQuality();
 }
 
 // ── Station observations ─────────────────────────────────────────────────────
@@ -983,14 +1177,20 @@ void WeatherBackend::fetchWeather() {
 // is one.
 void WeatherBackend::resolveStationsFor(double lat, double lon,
                                         const std::function<void(const QStringList &)> &done) {
-    const QUrl url(QStringLiteral("%1/%2,%3")
-                       .arg(QString::fromLatin1(kNwsPointsUrl))
-                       .arg(lat, 0, 'f', 4)
-                       .arg(lon, 0, 'f', 4));
+    const QUrl url(nwsUrl(QStringLiteral("/points/%1,%2")
+                              .arg(lat, 0, 'f', 4)
+                              .arg(lon, 0, 'f', 4)));
 
     QNetworkReply *reply = m_nam->get(nwsRequest(url));
     connect(reply, &QNetworkReply::finished, this, [this, reply, lat, lon, done]() {
         reply->deleteLater();
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            qWarning("[Weather] NWS points request timed out for %.4f,%.4f: %s",
+                     lat, lon, qPrintable(reply->errorString()));
+            emit fetchError(reply->errorString());
+            done({});
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             // Expected for anywhere the NWS doesn't cover — a 404 here is the
             // normal non-US path, not a problem worth warning about.
@@ -1005,8 +1205,15 @@ void WeatherBackend::resolveStationsFor(double lat, double lon,
         if (stationsUrl.isEmpty()) { done({}); return; }
 
         QNetworkReply *sr = m_nam->get(nwsRequest(QUrl(stationsUrl)));
-        connect(sr, &QNetworkReply::finished, this, [sr, lat, lon, done]() {
+        connect(sr, &QNetworkReply::finished, this, [this, sr, lat, lon, done]() {
             sr->deleteLater();
+            if (sr->error() == QNetworkReply::TimeoutError) {
+                qWarning("[Weather] station list request timed out for %.4f,%.4f: %s",
+                         lat, lon, qPrintable(sr->errorString()));
+                emit fetchError(sr->errorString());
+                done({});
+                return;
+            }
             if (sr->error() != QNetworkReply::NoError) {
                 qWarning("[Weather] station list failed: %s", qPrintable(sr->errorString()));
                 done({});
@@ -1048,8 +1255,8 @@ void WeatherBackend::fetchObservationChain(
     if (index < 0 || index >= stations.size()) { done({}, {}, {}); return; }
     const QString station = stations.at(index);
 
-    const QUrl url(QStringLiteral("https://api.weather.gov/stations/%1/observations/latest")
-                       .arg(station));
+    const QUrl url(nwsUrl(QStringLiteral("/stations/%1/observations/latest")
+                              .arg(station)));
 
     QNetworkReply *reply = m_nam->get(nwsRequest(url));
     connect(reply, &QNetworkReply::finished, this,
@@ -1060,6 +1267,14 @@ void WeatherBackend::fetchObservationChain(
             qInfo("[Weather] %s at %s — trying next station", why, qPrintable(station));
             fetchObservationChain(stations, index + 1, done);
         };
+
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            qWarning("[Weather] observation at %s timed out: %s",
+                     qPrintable(station), qPrintable(reply->errorString()));
+            emit fetchError(reply->errorString());
+            next("observation timeout");
+            return;
+        }
 
         if (reply->error() != QNetworkReply::NoError) { next("observation failed"); return; }
 
@@ -1083,7 +1298,12 @@ void WeatherBackend::resolveStations() {
     if (m_stationsResolved || !m_resolved) return;
     m_stationsResolved = true;   // one attempt per location, however it ends
 
-    resolveStationsFor(m_lat, m_lon, [this](const QStringList &stations) {
+    // A LOCATION change invalidates every reply already in flight. Without the
+    // epoch check, a station list from the old city lands after the new point
+    // resolves and its observation is overlaid on the new forecast.
+    const quint64 epoch = m_locationEpoch;
+    resolveStationsFor(m_lat, m_lon, [this, epoch](const QStringList &stations) {
+        if (epoch != m_locationEpoch) return;
         m_stations = stations;
         if (m_stations.isEmpty()) return;
         qInfo("[Weather] observation stations: %s", qPrintable(m_stations.join(", ")));
@@ -1093,9 +1313,11 @@ void WeatherBackend::resolveStations() {
 
 void WeatherBackend::fetchObservation() {
     if (m_stations.isEmpty()) return;
+    const quint64 epoch = m_locationEpoch;
     fetchObservationChain(m_stations, 0,
-                          [this](const QVariantMap &obs, const QDateTime &stamp,
+                          [this, epoch](const QVariantMap &obs, const QDateTime &stamp,
                                  const QString &station) {
+        if (epoch != m_locationEpoch) return;
         if (obs.isEmpty()) return;   // every station tried; keep the model's values
         m_obs        = obs;
         m_obsTime    = stamp;
@@ -1122,9 +1344,9 @@ void WeatherBackend::applyObservation() {
     // independently of the unit parameters sent to Open-Meteo.
     const auto toF   = [](double c)  { return c * 9.0 / 5.0 + 32.0; };
     const auto has   = [this](const char *k) { return m_obs.value(QLatin1String(k)).isValid(); };
-    const auto num   = [this](const char *k) { return m_obs.value(QLatin1String(k)).toDouble(); };
+    const auto num   = [this](const char *k) { return netNumber(m_obs, QLatin1String(k)); };
     const auto temp  = [&](double c) {
-        return QString::number(qRound(us ? toF(c) : c)) + QStringLiteral("°");
+        return QString::number(boundedRound(us ? toF(c) : c, -100.0, 150.0)) + QStringLiteral("°");
     };
 
     if (has("conditionCode")) {
@@ -1136,11 +1358,11 @@ void WeatherBackend::applyObservation() {
     if (has("temperature")) m_current["temperature"] = temp(num("temperature"));
     if (has("dewPoint"))    m_current["dewPoint"]    = temp(num("dewPoint"));
     if (has("humidity"))
-        m_current["humidity"] = QString::number(qRound(num("humidity"))) + QStringLiteral("%");
+        m_current["humidity"] = QString::number(boundedRound(num("humidity"), 0.0, 100.0)) + QStringLiteral("%");
     if (has("pressure")) {
         const double hPa = num("pressure") / 100.0;   // NWS reports pascals
         m_current["pressure"] = us
-            ? QString::number(hPa * 0.0295299830714, 'f', 2)
+            ? QString::number(hPa * 0.0295299830714, 'f', 2) + QStringLiteral(" INHG")
             : QString::number(hPa, 'f', 1) + QStringLiteral(" MB");
     }
     // Direction is null when the wind is calm or variable, and a bearing is the
@@ -1149,14 +1371,75 @@ void WeatherBackend::applyObservation() {
         const double kmh = num("windSpeed");
         m_current["wind"] = QStringLiteral("%1 %2")
                                 .arg(cardinal(num("windDir")))
-                                .arg(qRound(us ? kmh / 1.609344 : kmh));
+                                .arg(boundedRound(us ? kmh / 1.609344 : kmh, -200.0, 600.0));
     }
     if (has("visibility")) {
         const double m = num("visibility");
         m_current["visibility"] = us
-            ? QString::number(qRound(m / 1609.344)) + QStringLiteral(" MI.")
-            : QString::number(qRound(m / 1000.0))   + QStringLiteral(" KM");
+            ? QString::number(boundedRound(m / 1609.344, 0.0, 100.0)) + QStringLiteral(" MI.")
+            : QString::number(boundedRound(m / 1000.0, 0.0, 200.0))   + QStringLiteral(" KM");
     }
+}
+
+// ── Air quality ──────────────────────────────────────────────────────────────
+// A separate Open-Meteo host, same coordinates and free tier as the forecast
+// call. Nothing here is fatal: regions the air-quality model doesn't cover
+// answer without the layers we ask for, and the line simply never appears.
+void WeatherBackend::fetchAirQuality() {
+    if (!m_resolved) return;
+    QUrl url(endpointUrl("MP240_WEATHER_AIR_QUALITY_URL", kAirQualityUrl));
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("latitude"),  QString::number(m_lat, 'f', 4));
+    q.addQueryItem(QStringLiteral("longitude"), QString::number(m_lon, 'f', 4));
+    q.addQueryItem(QStringLiteral("current"),
+                   QStringLiteral("european_aqi,us_aqi"));
+    url.setQuery(q);
+
+    const quint64 epoch = m_locationEpoch;
+    QNetworkReply *reply = m_nam->get(QNetworkRequest(url));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, epoch]() {
+        reply->deleteLater();
+        if (epoch != m_locationEpoch) return;
+        if (reply->error() != QNetworkReply::NoError) {
+            qWarning("[Weather] air-quality fetch failed: %s",
+                     qPrintable(reply->errorString()));
+            return; // keep last good value
+        }
+        const QJsonObject cur = QJsonDocument::fromJson(reply->readAll())
+                                    .object()["current"].toObject();
+        if (cur.isEmpty()) {
+            qWarning("[Weather] air-quality response has no current object");
+            return;
+        }
+        // Keep both scales raw. The Units setting picks the label at display
+        // time, so a units flip can reformat instantly with no stale scale.
+        const auto layer = [&cur](const char *key) -> double {
+            const QJsonValue v = cur.value(QLatin1String(key));
+            return (v.isNull() || !v.isDouble()) ? -1.0 : v.toDouble();
+        };
+        const double eu = layer("european_aqi");
+        const double us = layer("us_aqi");
+        if (eu < 0.0 && us < 0.0) {
+            qInfo("[Weather] air-quality layers not offered for this location");
+            return;
+        }
+        m_aqiEu = eu;
+        m_aqiUs = us;
+        applyAirQuality();
+    });
+}
+
+void WeatherBackend::applyAirQuality() {
+    if (m_current.isEmpty()) return;
+    const bool us = useUsUnits();
+    const double v = us ? m_aqiUs : m_aqiEu;
+    if (v < 0.0) {
+        m_current.remove(QStringLiteral("airQuality"));
+        return;
+    }
+    m_current[QStringLiteral("airQuality")] = us
+        ? QStringLiteral("%1 %2").arg(boundedRound(v, 0.0, 500.0)).arg(aqiCategoryUs(v))
+        : QStringLiteral("%1 %2").arg(v, 0, 'f', 1).arg(aqiCategoryEu(v));
 }
 
 void WeatherBackend::buildForecast(const QJsonObject &daily) {
@@ -1178,8 +1461,8 @@ void WeatherBackend::buildForecast(const QJsonObject &daily) {
         const int code = codes.at(i).toInt();
         day["condition"] = conditionShortForCode(code, true);
         day["iconName"]  = iconForCode(code, true);
-        day["lo"] = QString::number(qRound(mins.at(i).toDouble()));
-        day["hi"] = QString::number(qRound(maxs.at(i).toDouble()));
+        day["lo"] = QString::number(boundedRound(mins.at(i).toDouble(), -100.0, 100.0));
+        day["hi"] = QString::number(boundedRound(maxs.at(i).toDouble(), -100.0, 100.0));
 
         m_forecast.append(day);
     }
@@ -1347,7 +1630,7 @@ void WeatherBackend::fetchOthers() {
         lons << QString::number(m["lon"].toDouble(), 'f', 4);
     }
 
-    QUrl url(QString::fromLatin1(kForecastUrl));
+    QUrl url(endpointUrl("MP240_WEATHER_FORECAST_URL", kForecastUrl));
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("latitude"),  lats.join(QLatin1Char(',')));
     q.addQueryItem(QStringLiteral("longitude"), lons.join(QLatin1Char(',')));
@@ -1385,7 +1668,7 @@ void WeatherBackend::fetchOthers() {
         for (int i = 0; i < entries.size() && i < m_otherPoints.size(); ++i) {
             const QJsonObject cur = entries.at(i).toObject()["current"].toObject();
             if (cur.isEmpty()) continue;
-            const double speed = cur["wind_speed_10m"].toDouble();
+            const double speed = netNumber(cur, QLatin1String("wind_speed_10m"));
             // Each city has its own daylight — Tokyo can be mid-morning while
             // the primary location is in the small hours. Kept for the station
             // overlay, which has no daylight of its own to report.
@@ -1394,15 +1677,15 @@ void WeatherBackend::fetchOthers() {
             m_otherIsDay.insert(i, isDay);
             rows.append(QVariantMap{
                 { "name", m_otherPoints.at(i).toMap()["name"] },
-                { "temp", QString::number(qRound(cur["temperature_2m"].toDouble())) },
+                { "temp", QString::number(netRound(cur, QLatin1String("temperature_2m"), -100.0, 100.0)) },
                 { "condition", conditionShortForCode(cur["weather_code"].toInt(), isDay) },
                 // The original showed CALM rather than a direction with no
                 // speed behind it.
-                { "wind", qRound(speed) == 0
+                { "wind", boundedRound(speed, -200.0, 600.0) == 0
                       ? QStringLiteral("CALM")
                       : QStringLiteral("%1 %2")
-                            .arg(cardinal(cur["wind_direction_10m"].toDouble()))
-                            .arg(qRound(speed)) },
+                            .arg(cardinal(netNumber(cur, QLatin1String("wind_direction_10m"))))
+                            .arg(boundedRound(speed, -200.0, 600.0)) },
             });
         }
         m_otherLocations = rows;
@@ -1487,17 +1770,17 @@ void WeatherBackend::applyOtherObservations() {
         r["condition"] = conditionShortForCode(obs["conditionCode"].toInt(),
                                                m_otherIsDay.value(i, true));
         if (obs["temperature"].isValid()) {
-            const double c = obs["temperature"].toDouble();
-            r["temp"] = QString::number(qRound(us ? c * 9.0 / 5.0 + 32.0 : c));
+            const double c = netNumber(obs, QLatin1String("temperature"));
+            r["temp"] = QString::number(boundedRound(us ? c * 9.0 / 5.0 + 32.0 : c, -100.0, 150.0));
         }
         if (obs["windDir"].isValid() && obs["windSpeed"].isValid()) {
-            const double kmh   = obs["windSpeed"].toDouble();
-            const int    speed = qRound(us ? kmh / 1.609344 : kmh);
+            const double kmh   = netNumber(obs, QLatin1String("windSpeed"));
+            const int    speed = boundedRound(us ? kmh / 1.609344 : kmh, -200.0, 600.0);
             // The original showed CALM rather than a direction with no speed
             // behind it.
             r["wind"] = speed == 0
                 ? QStringLiteral("CALM")
-                : QStringLiteral("%1 %2").arg(cardinal(obs["windDir"].toDouble())).arg(speed);
+                : QStringLiteral("%1 %2").arg(cardinal(netNumber(obs, QLatin1String("windDir")))).arg(speed);
         }
         m_otherLocations[row] = r;
     }

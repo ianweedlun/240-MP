@@ -1,0 +1,4 @@
+# Generated at runtime; never commit recordings, logs or lab state.
+runs/
+logs/
+state/

@@ -14,6 +14,11 @@ class EmbyBackend : public QObject {
 public:
     explicit EmbyBackend(const QString &appRoot, const QString &dataRoot, QObject *parent = nullptr);
 
+    // Request cookie echoed on streamUrlReadyTagged. 0 = untagged legacy,
+    // 1 = channel preview, 2 = channel tune. Keep values in sync with Plex,
+    // Jellyfin and VirtualChannelsBackend (they travel as a plain int).
+    enum class StreamFlow : int { None = 0, Preview = 1, Tune = 2 };
+
     // Auth
     Q_INVOKABLE bool has_auth();
     Q_INVOKABLE QString get_server_name();
@@ -48,6 +53,9 @@ public:
     Q_INVOKABLE void get_playback_url(const QString &itemId, const QString &mediaSourceId,
                                        int audioStreamIndex, int subtitleStreamIndex,
                                        bool forceTranscode = false);
+    Q_INVOKABLE void get_playback_url(const QString &itemId, const QString &mediaSourceId,
+                                       int audioStreamIndex, int subtitleStreamIndex,
+                                       bool forceTranscode, int flow, quint64 generation);
     Q_INVOKABLE void load_next_episode(const QString &currentItemId);
     Q_INVOKABLE void update_playback_progress(const QString &itemId, const QString &mediaSourceId, qint64 positionTicks, bool isPaused);
     Q_INVOKABLE void report_playback_stopped(const QString &itemId, const QString &mediaSourceId, qint64 positionTicks, bool failed = false);
@@ -59,6 +67,8 @@ public:
 
     // URL helpers for QML
     Q_INVOKABLE QString get_access_token() const { return m_accessToken; }
+    Q_INVOKABLE QString image_url(const QString &itemId, const QString &tag,
+                                  int width, int height) const;
     Q_INVOKABLE QString get_server_url() const { return m_serverUrl; }
 
     // Settings
@@ -90,6 +100,7 @@ signals:
     // Resume-or-next-unwatched episode for a series (empty map if none)
     void seriesNextUpReady(const QVariantMap &detail);
     void streamUrlReady(const QString &url);
+    void streamUrlReadyTagged(const QString &url, int flow, quint64 generation);
     void dynamicOptionsReady(const QString &key, const QVariant &options);
     void segmentsReady(const QString &itemId, const QVariantList &segments);
     void errorOccurred(const QString &message);
@@ -157,9 +168,15 @@ private:
     void ignoreSslErrors(QNetworkReply *reply) const;
 
     void loadAuthState();
-    void saveAuthState();
+    void saveAuthState();          // routine save — refuses a quarantined state
+    void saveAuthenticatedState(); // only after a successful user-initiated auth
+    void writeAuthState(bool afterUserAuth);
     void clearAuthState();
     void notifyAuthState();
+
+    // Set on corrupt/unreadable auth state. Routine saves are blocked and the
+    // UI is told to re-authenticate; only a successful user auth clears it.
+    bool m_authQuarantined = false;
 
     QJsonObject loadConfig() const;
 

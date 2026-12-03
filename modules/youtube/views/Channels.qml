@@ -58,6 +58,7 @@ FocusScope {
 
         function onChannelsLoaded(channels) {
             channelsRoot.isLoading = false
+            appCore.note_state("yt-rows", "view=channels path=file rows=" + channels.length)
             channelsRoot.items = channels
             channelsRoot.letterIndex = channelsRoot.buildLetterIndex(channels)
             if (channels.length > 0) {
@@ -124,7 +125,7 @@ FocusScope {
     }
 
     // Channel list
-    ListView {
+    RowTrackingListView {
         id: itemList
         model: items
         opacity: letterNavActive ? 0.3 : 1

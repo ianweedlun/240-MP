@@ -1,0 +1,20 @@
+# Lab-only ALSA routing. Installed into the rig HOME by start-rig.sh.
+# Everything that plays lands on the snd-aloop playback side; the recorder
+# reads the capture side. No speaker output by design.
+pcm.!default {
+    type plug
+    slave.pcm "labloop"
+}
+# Pinned to 48 kHz/S16/stereo: the loopback device rejects mono and 44.1 kHz
+# outright, and Qt sound effects plus mpv do not agree on either.
+pcm.labloop {
+    type plug
+    slave {
+        pcm "hw:Loopback,0,0"
+        rate 48000
+        channels 2
+        format S16_LE
+    }
+}
+# ctl intentionally stays on the real card: the app probes a Master mixer at
+# startup and the Loopback card exposes no mixer controls.

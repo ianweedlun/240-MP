@@ -1,5 +1,9 @@
 #include "InputManager.h"
 #include "../AppCore.h"
+#include "../util/DisplayHandoff.h"
+#include "../modules/retroarch/RetroArchBackend.h"
+#include "../audio/VolumeManager.h"
+#include "../audio/VolumeKeyMap.h"
 
 #include <QCoreApplication>
 #include <QGuiApplication>
@@ -37,6 +41,12 @@ constexpr int kEvdevKeyBase = 0x02000000;
 // wire their center/OK button as a literal left click rather than any kind of
 // key, so it never generates a QKeyEvent at all. Distinct base, same QHash.
 constexpr int kMouseButtonBase = 0x03000000;
+
+// A level-triggered notifier can re-fire while the fd still has data, so the
+// drain slot only needs to process a bounded slice per activation. Without a
+// budget a writer faster than the slot keeps ::read() returning full events and
+// the GUI thread never gets the event loop back.
+constexpr int kConsumerDrainBudget = 256;
 
 // Analog stick thresholds (of ±32768). Engage above one, release below the
 // other — the gap prevents flutter when the stick rests near the threshold.
@@ -85,6 +95,9 @@ InputManager::InputManager(const QString &dataRoot, AppCore *appCore, QObject *p
     connect(&m_pollTimer,        &QTimer::timeout, this, &InputManager::pollSdl);
     connect(&m_repeatDelayTimer, &QTimer::timeout, this, &InputManager::onRepeatDelayElapsed);
     connect(&m_repeatTimer,      &QTimer::timeout, this, &InputManager::onRepeatTick);
+#ifdef APP_TELEMETRY
+    connect(&m_debugKeyTimer,    &QTimer::timeout, this, [this]{ pollDebugKeyChannel(); });
+#endif
 
     rebuildMapping();
     initSdl();
@@ -92,6 +105,9 @@ InputManager::InputManager(const QString &dataRoot, AppCore *appCore, QObject *p
     loadKeyRemap();
     if (m_appCore)
         connect(m_appCore, &AppCore::appSettingChanged, this, &InputManager::onAppSettingChanged);
+#ifdef APP_TELEMETRY
+    startDebugKeyChannel();
+#endif
 
 #ifdef Q_OS_LINUX
     openConsumerControlDevice();
@@ -123,6 +139,18 @@ InputManager::~InputManager() {
 
 void InputManager::setTargetWindow(QQuickWindow *window) {
     m_window = window;
+}
+
+void InputManager::setDisplayHandoff(DisplayHandoff *handoff) {
+    m_handoff = handoff;
+}
+
+void InputManager::setGameObserver(RetroArchBackend *backend) {
+    m_raBackend = backend;
+}
+
+void InputManager::setVolumeManager(VolumeManager *volume) {
+    m_volume = volume;
 }
 
 // ── SDL lifecycle ─────────────────────────────────────────────────────────────
@@ -246,6 +274,8 @@ InputManager::Action InputManager::actionFromString(const QString &name, bool *o
     if (name == "select")     return Action::Select;
     if (name == "back")       return Action::Back;
     if (name == "play_pause" || name == "playpause") return Action::PlayPause;
+    if (name == "channel_up"   || name == "channelup")   return Action::ChannelUp;
+    if (name == "channel_down" || name == "channeldown") return Action::ChannelDown;
     if (name == "none")       return Action::None;
     *ok = false;
     return Action::None;
@@ -374,13 +404,24 @@ void InputManager::loadKeyRemap() {
     if (!m_appCore)
         return;
     static const struct { const char *name; Action action; } kRemapActions[] = {
-        { "up",     Action::Up },
-        { "down",   Action::Down },
-        { "left",   Action::Left },
-        { "right",  Action::Right },
-        { "select", Action::Select },
-        { "back",   Action::Back },
+        { "up",           Action::Up },
+        { "down",         Action::Down },
+        { "left",         Action::Left },
+        { "right",        Action::Right },
+        { "select",       Action::Select },
+        { "back",         Action::Back },
+        { "channel_up",   Action::ChannelUp },
+        { "channel_down", Action::ChannelDown },
     };
+
+#ifdef Q_OS_LINUX
+    // A remote that sends the standard channel codes works without being bound
+    // first. Seeded before the stored bindings so anything the viewer has set
+    // for those buttons still wins.
+    m_keyRemap[kEvdevKeyBase + KEY_CHANNELUP]   = Action::ChannelUp;
+    m_keyRemap[kEvdevKeyBase + KEY_CHANNELDOWN] = Action::ChannelDown;
+#endif
+
     for (const auto &entry : kRemapActions) {
         bool ok = false;
         const int qtKey = m_appCore->get_setting(QString(), QStringLiteral("remote_keymap.") + entry.name).toInt(&ok);
@@ -397,6 +438,10 @@ void InputManager::onAppSettingChanged(const QString &key, const QString &value)
 
 void InputManager::setRemapCapture(bool active) {
     m_remapCapture = active;
+}
+
+void InputManager::setInterceptMediaKeys(bool intercept) {
+    m_interceptMediaKeys = intercept;
 }
 
 #ifdef Q_OS_LINUX
@@ -439,7 +484,11 @@ void InputManager::openConsumerControlDevice() {
 
 void InputManager::onConsumerControlReadable() {
     struct input_event ev;
+    int processed = 0;
     for (;;) {
+        if (processed >= kConsumerDrainBudget)
+            break;   // let the event loop run; the notifier re-arms on leftover data
+        ++processed;
         const ssize_t n = ::read(m_consumerFd, &ev, sizeof(ev));
         if (n != ssize_t(sizeof(ev))) {
             if (n < 0 && errno == EINTR)
@@ -472,13 +521,26 @@ void InputManager::onConsumerControlReadable() {
         }
 
         const Action a = m_keyRemap.value(extendedId, Action::None);
-        if (a == Action::None)
+        if (a == Action::None) {
+            // A remote's number buttons are not actions to bind but the digits
+            // a keyboard would send, so they go to the window as those keys
+            // for the views that read them (the channel dial).
+            if (const int digit = qtDigitForEvdevCode(ev.code))
+                postKey(digit, ev.value == 1 ? QEvent::KeyPress : QEvent::KeyRelease, false);
             continue;
+        }
         if (ev.value == 1)
             beginPress(a);
         else
             releaseAction(a);
     }
+}
+
+int InputManager::qtDigitForEvdevCode(int code) {
+    if (code >= KEY_1 && code <= KEY_9) return Qt::Key_1 + (code - KEY_1);
+    if (code == KEY_0) return Qt::Key_0;
+    if (code >= KEY_NUMERIC_0 && code <= KEY_NUMERIC_9) return Qt::Key_0 + (code - KEY_NUMERIC_0);
+    return 0;
 }
 #endif
 
@@ -655,6 +717,13 @@ void InputManager::beginPress(Action a) {
 void InputManager::releaseAction(Action a) {
     if (a == Action::None)
         return;
+    // A direct deliverPress caller (Right Shift or a keyboard remap) has no
+    // entry in m_heldActions, but its release still ends a telemetry press run.
+    // Rearm before the held-state early return or every later tap stays silent.
+#ifdef APP_TELEMETRY
+    if (m_telemLastAction == a)
+        m_telemLastAction = Action::None; // a fresh press of same key logs again
+#endif
     // Ignore a release for an action that isn't held — the mirror device's
     // duplicate release, or a stray release with no matching press.
     if (!m_heldActions.remove(a))
@@ -664,9 +733,16 @@ void InputManager::releaseAction(Action a) {
         m_repeatDelayTimer.stop();
         m_repeatTimer.stop();
     }
-    // mpv's "keypress" command is one-shot — releases only matter for QML.
-    if (windowActive())
+    // mpv's "keypress" command is one-shot, but the app's held-key shaping
+    // (coalesced seeks) ends on key-up — forward the release on the direct-IPC
+    // path too. QML gets its release as a posted key event.
+    if (windowActive()) {
         postKey(qtKeyForAction(a), QEvent::KeyRelease, false);
+    } else {
+        const QString mpvKey = mpvKeyForAction(a);
+        if (!mpvKey.isEmpty())
+            emit mpvKeyReleased(mpvKey);
+    }
 }
 
 // While the Qt window is active, actions become posted key events into QML.
@@ -676,11 +752,142 @@ void InputManager::releaseAction(Action a) {
 // forwarding does on platforms where the window stays active (RPi/EGLFS).
 // When mpv isn't running either, sendKey is a no-op, so background presses
 // while the user is in another app do nothing — same as keyboard.
+// TELEMETRY-only debug key channel: lines appended to a plain file are
+// injected through deliverPress, the same chokepoint real input uses. Lets an
+// agent drive a local offscreen run with `echo -ne 'down\n' >> /tmp/240mp_key.in`
+// while reading /tmp/240mp_state.log — the Pi keeps the golden CRT gate.
+void InputManager::startDebugKeyChannel()
+{
+#ifdef APP_TELEMETRY
+    // T2/T4 (issue #111): per-instance override for concurrent lab instances.
+    // The poll below keeps a per-instance read offset, so two apps sharing one
+    // file both consume every key — isolated channels need distinct files.
+    // Default unchanged: /tmp/240mp_key.in.
+    m_debugKeyFile = qEnvironmentVariable("240MP_KEY_FILE",
+                                          QStringLiteral("/tmp/240mp_key.in"));
+    m_debugKeyTimer.setInterval(200);
+    m_debugKeyTimer.start();
+#endif
+}
+
+void InputManager::pollDebugKeyChannel()
+{
+#ifdef APP_TELEMETRY
+    if (m_debugKeyFile.isEmpty())
+        return;
+    QFile f(m_debugKeyFile);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    f.seek(m_debugKeyOffset);
+    const QByteArray chunk = f.readAll();
+    m_debugKeyOffset += chunk.size();
+    f.close();
+    const QStringList lines = QString::fromUtf8(chunk).split(QChar('\n'));
+    for (const QString &raw : lines) {
+        const QString cmd = raw.trimmed().toLower();
+        if (cmd.isEmpty())
+            continue;
+        if (cmd == QLatin1String("shot") || cmd == QLatin1String("f12")) {
+            // same capture chokepoint as the physical/injected capture keys
+            if (m_appCore)
+                QMetaObject::invokeMethod(m_appCore, "takeScreenshot");
+            continue;
+        }
+        if (cmd.startsWith(QLatin1String("shot "))) {
+            // named capture during scripted walks -> 240mp_screenshot_<tag>_<id>.png
+            QString rawId = cmd.mid(5).trimmed();
+            if (m_appCore && !rawId.isEmpty()) {
+                // The invokable takes the capture id; without Q_ARG the meta-call
+                // never matches and the named shot silently does nothing.
+                QString captured;
+                QMetaObject::invokeMethod(m_appCore, "takeScreenshotWithLabel",
+                                           Q_RETURN_ARG(QString, captured),
+                                           Q_ARG(QString, rawId));
+            }
+            continue;
+        }
+        if (cmd == QLatin1String("volup") || cmd == QLatin1String("volumeup")
+            || cmd == QLatin1String("voldown") || cmd == QLatin1String("volumedown")
+            || cmd == QLatin1String("volmute") || cmd == QLatin1String("volumemute")) {
+            // Volume keys never become Actions — they go straight through the
+            // app-level eventFilter to VolumeManager. Post real Qt volume key
+            // events so the lab drive exercises that exact path, hardware-shaped.
+            const int volQtKey = cmd.contains(QLatin1String("up"))   ? Qt::Key_VolumeUp
+                               : cmd.contains(QLatin1String("down")) ? Qt::Key_VolumeDown
+                                                                     : Qt::Key_VolumeMute;
+            postKey(volQtKey, QEvent::KeyPress, false);
+            postKey(volQtKey, QEvent::KeyRelease, false);
+            continue;
+        }
+        Action a = Action::None;
+        if (cmd == QLatin1String("up")) a = Action::Up;
+        else if (cmd == QLatin1String("down")) a = Action::Down;
+        else if (cmd == QLatin1String("left")) a = Action::Left;
+        else if (cmd == QLatin1String("right")) a = Action::Right;
+        else if (cmd == QLatin1String("select") || cmd == QLatin1String("enter")) a = Action::Select;
+        else if (cmd == QLatin1String("back") || cmd == QLatin1String("escape")) a = Action::Back;
+        else if (cmd == QLatin1String("playpause") || cmd == QLatin1String("space")) a = Action::PlayPause;
+        else if (cmd == QLatin1String("channelup") || cmd == QLatin1String("channel_up")) a = Action::ChannelUp;
+        else if (cmd == QLatin1String("channeldown") || cmd == QLatin1String("channel_down")) a = Action::ChannelDown;
+        if (a != Action::None) {
+            deliverPress(a, false);
+            // Each file line is a complete tap, but this channel has no release
+            // event. Rearm only the telemetry dedup; do not synthesize a second
+            // key release or otherwise change the injected key's behavior.
+            m_telemLastAction = Action::None;
+        }
+    }
+#endif
+}
+
 void InputManager::deliverPress(Action a, bool autoRepeat) {
-    if (windowActive())
+#ifdef APP_TELEMETRY
+    const auto actionName = [](Action a) -> QString {
+        switch (a) {
+        case Action::Up:    return QStringLiteral("up");
+        case Action::Down:  return QStringLiteral("down");
+        case Action::Left:  return QStringLiteral("left");
+        case Action::Right: return QStringLiteral("right");
+        case Action::Select:return QStringLiteral("select");
+        case Action::Back:  return QStringLiteral("back");
+        case Action::PlayPause: return QStringLiteral("playpause");
+        case Action::ChannelUp: return QStringLiteral("channel_up");
+        case Action::ChannelDown: return QStringLiteral("channel_down");
+        default: return QStringLiteral("none");
+        }
+    };
+    // Input-decision telemetry: the delivered/suppressed call is the ground
+    // truth for stack-skew bugs — read it instead of inferring from nav.
+    // Note: evdev/remote keys arrive with the kernel auto-repeat flag set, so
+    // the gate must be "action changed", not "!autoRepeat" (which hides every
+    // remote press). One line per distinct press run.
+    const bool telemetryFirst = (a != m_telemLastAction);
+    if (telemetryFirst)
+        m_telemLastAction = a;
+    // The suppression itself (documented in .hermes.md Input Flow #5): a child
+    // game (RetroArch) owns the console and already consumed this key from the
+    // same evdev/SDL stream — delivering it too would pop QML nav one extra
+    // time. mpv keeps delivering: Player views translate keys into mpv IPC.
+    if (m_raBackend && m_raBackend->gameRunning()) {
+        if (telemetryFirst && m_appCore)
+            m_appCore->note_state("key", actionName(a) + " suppressed=game");
+        return;
+    }
+    if (m_handoff && m_handoff->isHeldBy(QStringLiteral("retroarch"))) {
+        if (telemetryFirst && m_appCore)
+            m_appCore->note_state("key", actionName(a) + " suppressed=handoff");
+        return;
+    }
+    if (telemetryFirst && m_appCore)
+        m_appCore->note_state("key", actionName(a) + (windowActive() ? " delivered" : " mpv-ipc"));
+#endif
+    // An action mpv has no equivalent for goes to the app even while mpv holds
+    // the screen, rather than being forwarded as an empty key and lost.
+    const QString mpvKey = mpvKeyForAction(a);
+    if (windowActive() || mpvKey.isEmpty())
         postKey(qtKeyForAction(a), QEvent::KeyPress, autoRepeat);
     else
-        emit mpvKeyRequested(mpvKeyForAction(a));
+        emit mpvKeyRequested(mpvKey, autoRepeat);
 }
 
 void InputManager::onRepeatDelayElapsed() {
@@ -722,6 +929,12 @@ int InputManager::qtKeyForAction(Action a) {
     case Action::Select:    return Qt::Key_Return;
     case Action::Back:      return Qt::Key_Escape;
     case Action::PlayPause: return Qt::Key_Space;
+    // The QML Qt namespace only carries the classic key table — Qt.Key_ChannelUp
+    // is undefined in QML, so QML-side zap branches could never match it. Page
+    // keys are the guaranteed aliases every view handler already pairs with the
+    // channel constants.
+    case Action::ChannelUp:   return Qt::Key_PageUp;
+    case Action::ChannelDown: return Qt::Key_PageDown;
     case Action::None:      break;
     }
     return 0;
@@ -737,6 +950,10 @@ QString InputManager::mpvKeyForAction(Action a) {
     case Action::Select:    return QStringLiteral("ENTER");
     case Action::Back:      return QStringLiteral("ESC");
     case Action::PlayPause: return QStringLiteral("SPACE");
+    // mpv has no notion of a channel, so these have no key to forward. An
+    // empty name is what tells deliverPress to give them to the app instead.
+    case Action::ChannelUp:
+    case Action::ChannelDown: break;
     case Action::None:      break;
     }
     return QString();
@@ -829,6 +1046,38 @@ bool InputManager::eventFilter(QObject *obj, QEvent *event) {
     const auto *ke = static_cast<QKeyEvent *>(event);
     const bool synthetic = ke->nativeScanCode() == kSyntheticScanCode;
 
+    // Raw-channel gameplay suppression: while a RetroArch child owns the console
+    // it has already read this very key off the shared evdev stream — remote/
+    // desktop arrows, Enter and Escape arrive HERE as ordinary QKeyEvents via
+    // Qt's EGLFS reader, never touching deliverPress. Letting the raw event
+    // reach QML too pops the nav stack one extra time (user-visible symptom:
+    // exiting after a launched game landed on Settings instead of the module
+    // list). Same condition as deliverPress's gate: gameRunning().
+    if (!synthetic && m_raBackend && m_raBackend->gameRunning()) {
+        switch (ke->key()) {
+        case Qt::Key_Up: case Qt::Key_Down: case Qt::Key_Left: case Qt::Key_Right:
+        case Qt::Key_Return: case Qt::Key_Enter: case Qt::Key_Escape:
+#ifdef APP_TELEMETRY
+            if (type == QEvent::KeyPress && m_appCore) {
+                static const struct { int k; const char *n; } nm[] = {
+                    {Qt::Key_Up, "up"}, {Qt::Key_Down, "down"},
+                    {Qt::Key_Left, "left"}, {Qt::Key_Right, "right"},
+                    {Qt::Key_Return, "select"}, {Qt::Key_Enter, "select"},
+                    {Qt::Key_Escape, "back"}};
+                for (const auto &e : nm)
+                    if (e.k == ke->key()) {
+                        m_appCore->note_state("key",
+                            QStringLiteral("%1 suppressed=raw-game").arg(e.n));
+                        break;
+                    }
+            }
+#endif
+            return true; // consume: the child owns this key, QML must not
+        default:
+            break;
+        }
+    }
+
     if (type == QEvent::KeyPress && !synthetic)
         setLastInputDevice(QStringLiteral("keyboard"));
 
@@ -891,19 +1140,104 @@ bool InputManager::eventFilter(QObject *obj, QEvent *event) {
         }
     }
 
+#ifdef APP_TELEMETRY
+    // Default keyboard/remote navigation reaches QML directly; it never calls
+    // deliverPress(). Observe that raw channel here or the Pi control server's
+    // ordinary Up/Down/Return/Escape taps leave no key-decision evidence at all.
+    // This is logging only: the event still follows the normal return-false path.
+    if (!synthetic && m_appCore) {
+        Action rawAction = Action::None;
+        const char *rawName = nullptr;
+        switch (ke->key()) {
+        case Qt::Key_Up:         rawAction = Action::Up;        rawName = "up";        break;
+        case Qt::Key_Down:       rawAction = Action::Down;      rawName = "down";      break;
+        case Qt::Key_Left:       rawAction = Action::Left;      rawName = "left";      break;
+        case Qt::Key_Right:      rawAction = Action::Right;     rawName = "right";     break;
+        case Qt::Key_Return:
+        case Qt::Key_Enter:      rawAction = Action::Select;    rawName = "select";    break;
+        case Qt::Key_Escape:
+        case Qt::Key_Backspace:
+        case Qt::Key_Back:       rawAction = Action::Back;      rawName = "back";      break;
+        case Qt::Key_Space:      rawAction = Action::PlayPause; rawName = "playpause"; break;
+        default:                                                                     break;
+        }
+        if (rawAction != Action::None) {
+            if (type == QEvent::KeyRelease) {
+                if (m_telemLastAction == rawAction)
+                    m_telemLastAction = Action::None;
+            } else if (rawAction != m_telemLastAction) {
+                m_telemLastAction = rawAction;
+                m_appCore->note_state(QStringLiteral("key"),
+                                      QStringLiteral("%1 delivered").arg(QLatin1String(rawName)));
+            }
+        }
+    }
+#endif
+
+    // Keypad Enter arrives as Qt::Key_Enter, a distinct key from Qt::Key_Return,
+    // but QML's convenience handler `Keys.onReturnPressed` fires for Return only.
+    // Every view built on it (module list, the YouTube lists) therefore ignored
+    // the keypad key even though the action map treats both as Select. Re-deliver
+    // it as Return so each view sees one select key whatever the source emits.
+    // Placed after the raw-key observation and the remap/capture blocks: a
+    // physical press still logs exactly one decision row (the re-delivered copy
+    // is app-synthetic), and a user remap of the keypad key still wins. Release
+    // and autorepeat are re-delivered with the press so held-key behaviour is
+    // unchanged, while a focused text field keeps the untouched key to type.
+    if (!synthetic && ke->key() == Qt::Key_Enter && !textInputHasFocus()) {
+        postKey(Qt::Key_Return, type, ke->isAutoRepeat());
+        return true;
+    }
+
     // HID media keys drive mpv directly over IPC (sendKey no-ops when mpv isn't
     // running, so they're harmless while browsing). Volume keys repeat while
     // held; the rest fire once per press so a held key is a single seek/chapter
     // jump. On macOS during fullscreen playback mpv holds the keyboard and these
     // never reach us — mpv binds the same names natively.
-    const QString mediaKey = mpvKeyForMediaEvent(ke);
+    // A module that handles volume/media keys itself (Weather's volume OSD)
+    // disables interception; the keys then fall through and QML sees them.
+    //
+    // Volume is the exception, and always will be: #34 made it app-wide, so a
+    // volume key moves the system mixer through VolumeManager no matter which
+    // module is on screen or whether a player is running. Only the other media
+    // keys honour the interception switch. The key->action decision lives in
+    // audio/VolumeKeyMap.h so a unit test can hold it still.
+    const audio::VolumeKey volKey = audio::volumeKeyFor(ke->key());
+    if (volKey != audio::VolumeKey::None && m_volume) {
+        // Non-blocking by contract (t_82bed393): VolumeManager computes the new
+        // state from its cache, submits the async mixer request and returns —
+        // no process spawn, no I/O wait on this event-filter path. Key repeat,
+        // ordering and propagation are unchanged; the volume-stall harness
+        // gates the heartbeat gap this call can produce (<16 ms with a 200 ms
+        // mixer stub on both backends).
+        if (type == QEvent::KeyPress)
+            audio::applyVolumeKey(*m_volume, volKey);
+        return true;   // swallow the release too: the manager already moved
+    }
+
+    const QString mediaKey = m_interceptMediaKeys ? mpvKeyForMediaEvent(ke) : QString();
     if (!mediaKey.isEmpty()) {
         if (type == QEvent::KeyPress) {
-            // Volume keys repeat while held; everything else fires once per press.
-            // mediaKey is the single source of truth for which key this is.
-            const bool isVolume = mediaKey.startsWith(QLatin1String("VOLUME"));
-            if (isVolume || !ke->isAutoRepeat())
-                emit mpvKeyRequested(mediaKey);
+            // Volume never reaches here — it returns above as an app-wide
+            // VolumeManager key. Everything left fires once per press so a held
+            // key is a single seek/chapter jump.
+            if (!ke->isAutoRepeat())
+                emit mpvKeyRequested(mediaKey, false);
+        }
+        return true;
+    }
+
+    // F12/Tab: trigger screenshot (debug). Physical F12 on the daily driver;
+    // Tab for the injected control-server channel — Qt's EGLFS keymap drops
+    // F-series codes from injection while Tab survives, and injected events
+    // are raw (not app-synthetic), so Tab is the only injectable capture key.
+    // Trade-off: a physical Tab press also captures (rare; NFC text uses
+    // TextInput text events, not KeyPress Tab).
+    if (type == QEvent::KeyPress && !ke->isAutoRepeat()
+        && (ke->key() == Qt::Key_F12 || ke->key() == Qt::Key_Tab)) {
+        qInfo("[input] capture key pressed — triggering screenshot");
+        if (m_appCore) {
+            QMetaObject::invokeMethod(m_appCore, "takeScreenshot");
         }
         return true;
     }

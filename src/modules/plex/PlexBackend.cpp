@@ -1,9 +1,13 @@
 #include "PlexBackend.h"
+#include "../../util/ConfigFile.h"
+#include "PlaybackDecision.h"
 
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkRequest>
 #include <QNetworkReply>
+#include <QEventLoop>
 #include <QSslError>
 #include <QUrlQuery>
 #include <QCoreApplication>
@@ -16,11 +20,59 @@
 #include <QDateTime>
 #include <QRandomGenerator>
 
+#include <cmath>
+
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/bio.h>
 
-static const QString PLEX_TV = QStringLiteral("https://plex.tv");
+// Test seam: the regression suite repoints auth traffic at a loopback fixture.
+// Mutable only through setPlexTvUrlForTests(); production never calls it.
+static QString PLEX_TV = QStringLiteral("https://plex.tv");
+
+// PLEX-RESPONSE-BODY-CAP-01: one no-progress deadline and two parse caps for
+// Plex replies. setTransferTimeout() restarts on every arriving byte, so a
+// slow-but-progressing library load is not cut off; a peer that goes silent is.
+// The byte cap is checked from Content-Length and from the running byte count,
+// so close-delimited and underestimated bodies are bounded too. The item cap
+// keeps a huge library from building and flattening a model on the GUI thread.
+static constexpr int kPlexTransferTimeoutMs = 5000;
+static constexpr qint64 kPlexMaxResponseBytes = 64LL * 1024 * 1024;
+static constexpr int kPlexMaxMetadataItems = 10000;
+
+// PLEX-JWT-REFRESH-LATCH-01: hard TOTAL deadline for the two-hop auth exchange.
+// The transport deadline above is inactivity-based — Qt restarts it on every
+// byte — so a peer trickling one byte every few seconds keeps the refresh
+// single-flight guard latched forever. 15 s is 3x the no-progress deadline:
+// enough for a slow-but-progressing exchange, short enough to bound a trickle.
+static constexpr int kPlexAuthWatchdogMs = 15000;
+static constexpr int kPlexAuthWatchdogTestMinMs = 300;
+static constexpr int kPlexAuthWatchdogTestMaxMs = 60000;
+
+// errorOccurred() carries a QString for QML; the uppercase token is the typed
+// part. Callers compose the human context ("LOAD LIBRARY FAILED: " + token).
+enum class PlexError {
+    TransferTimeout,
+    ResponseTooLarge,
+    ItemLimitExceeded,
+};
+
+static QString plexErrorText(PlexError error) {
+    switch (error) {
+    case PlexError::TransferTimeout:   return QStringLiteral("PLEX TRANSFER TIMEOUT");
+    case PlexError::ResponseTooLarge:  return QStringLiteral("PLEX RESPONSE TOO LARGE");
+    case PlexError::ItemLimitExceeded: return QStringLiteral("PLEX ITEM LIMIT EXCEEDED");
+    }
+    return QStringLiteral("PLEX ERROR");
+}
+
+// The transport deadline surfaces as QNetworkReply::TimeoutError; map it to
+// the typed reason so callers never emit a bare "Operation timed out".
+static QString plexNetworkErrorText(QNetworkReply *reply) {
+    return reply->error() == QNetworkReply::TimeoutError
+        ? plexErrorText(PlexError::TransferTimeout)
+        : reply->errorString();
+}
 
 // Auth logging helpers.  plex.tv issues JWTs while PMS only accepts opaque
 // per-server tokens, so "which kind of token did we end up with" is the single
@@ -60,8 +112,23 @@ PlexBackend::PlexBackend(const QString &appRoot, const QString &dataRoot, QObjec
     , m_nam(new QNetworkAccessManager(this))
     , m_pollTimer(new QTimer(this))
 {
+    m_authWatchdog.setSingleShot(true);
+    connect(&m_authWatchdog, &QTimer::timeout, this, &PlexBackend::onAuthWatchdogTimeout);
     m_pollTimer->setInterval(2000);
     connect(m_pollTimer, &QTimer::timeout, this, &PlexBackend::pollPinTick);
+}
+
+PlexBackend::~PlexBackend() {
+    m_authWatchdog.stop();
+    // No callback during teardown. QPointer + this-context connections keep a
+    // late finished lambda from touching a destroyed backend.
+}
+
+void PlexBackend::setPlexTvUrlForTests(const QString &url) { PLEX_TV = url; }
+
+void PlexBackend::setAuthWatchdogMsForTests(int ms) {
+    m_authWatchdogMs = qBound(kPlexAuthWatchdogTestMinMs, ms,
+                              kPlexAuthWatchdogTestMaxMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -91,20 +158,14 @@ void PlexBackend::saveAuth(const QJsonObject &auth) const {
 }
 
 QJsonObject PlexBackend::loadConfig() const {
-    QFile f(m_dataRoot + "/config.json");
-    if (f.open(QIODevice::ReadOnly)) {
-        QJsonParseError err;
-        auto doc = QJsonDocument::fromJson(f.readAll(), &err);
-        if (err.error == QJsonParseError::NoError && doc.isObject())
-            return doc.object();
-    }
-    return {};
+    // CFG-01: shared policy reader (missing != corrupt; loud on damage).
+    return cfgfile::load(m_dataRoot).doc;
 }
 
-void PlexBackend::saveConfig(const QJsonObject &cfg) const {
-    QFile f(m_dataRoot + "/config.json");
-    if (!f.open(QIODevice::WriteOnly)) return;
-    f.write(QJsonDocument(cfg).toJson(QJsonDocument::Indented));
+bool PlexBackend::saveConfig(const QJsonObject &cfg) const {
+    // CFG-01: guarded atomic write. Open/write failures were fully silent here
+    // before — the auth/server-selection paths now get checked returns + fsync.
+    return cfgfile::save(m_dataRoot, cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -127,6 +188,8 @@ QString PlexBackend::clientId() const {
 
 QNetworkRequest PlexBackend::plexRequest(const QUrl &url, const QString &token) const {
     QNetworkRequest req(url);
+    // Single choke point for GET/POST/PUT/DELETE and the JSON POST variant.
+    req.setTransferTimeout(kPlexTransferTimeoutMs);
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Plex-Client-Identifier", clientId().toLatin1());
     req.setRawHeader("X-Plex-Product", "240-MP");
@@ -192,6 +255,63 @@ QNetworkReply *PlexBackend::plexPostJson(const QUrl &url, const QString &token,
     auto *reply = m_nam->post(req, body);
     ignoreSslErrors(reply);
     return reply;
+}
+
+QByteArray PlexBackend::readCappedReply(QNetworkReply *reply, bool *ok) {
+    QByteArray body;
+    if (ok) *ok = false;
+    if (!reply) return {};
+
+    bool rejected = false;
+    bool finished = false;
+    QEventLoop loop;
+
+    auto reject = [&]() {
+        if (rejected || finished) return;
+        rejected = true;
+        reply->abort();
+        reply->close();
+        emit errorOccurred(plexErrorText(PlexError::ResponseTooLarge));
+        loop.quit();
+    };
+
+    // Drain in bounded chunks: one readyRead can carry megabytes, and a single
+    // giant read() would itself stall the GUI thread. Reading also releases
+    // Qt's ~3 MiB reply buffer so the server keeps sending instead of hanging.
+    auto drain = [&]() {
+        while (!rejected && !finished && reply->bytesAvailable() > 0) {
+            const QByteArray chunk = reply->read(qMin<qint64>(reply->bytesAvailable(), 256 * 1024));
+            if (chunk.isEmpty()) break;
+            if (static_cast<qint64>(body.size()) + chunk.size() > kPlexMaxResponseBytes) {
+                reject();
+                return;
+            }
+            body += chunk;
+        }
+    };
+
+    // Loop as context: every connection dies with it on return, so a late
+    // signal from an aborted reply can never touch these stack locals.
+    connect(reply, &QNetworkReply::metaDataChanged, &loop, [&]() {
+        if (rejected || finished) return;
+        const qint64 declared =
+            reply->header(QNetworkRequest::ContentLengthHeader).toLongLong();
+        if (declared > kPlexMaxResponseBytes) reject();
+    });
+    connect(reply, &QNetworkReply::readyRead, &loop, [&]() { drain(); });
+    connect(reply, &QNetworkReply::finished, &loop, [&]() {
+        finished = true;
+        loop.quit();
+    });
+
+    // Small replies can already be buffered by the time the handlers attach.
+    drain();
+    if (!rejected && !reply->isFinished())
+        loop.exec();
+    if (!rejected) drain();  // bytes delivered just before finished()
+
+    if (ok) *ok = !rejected;
+    return rejected ? QByteArray{} : body;
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +417,21 @@ QString PlexBackend::buildDeviceJwt(EVP_PKEY *key, const QString &keyId,
     return QString::fromLatin1(sigInput + '.' + sigB64);
 }
 
+// PLEX-JWT-EXP-CAST-UB-01: a persisted exp is a user-editable JSON number.
+// Casting an out-of-range double to qint64 is undefined behaviour, and a
+// resulting INT64_MIN wraps again on `exp - 86400`, flipping the refresh
+// decision. Reject anything that is not a finite, nonnegative number that fits
+// a qint64; 2^63 is the first double past INT64_MAX. Rejected values return 0
+// so callers keep treating them as expired.
+static qint64 jwtExpToQint64(const QJsonValue &v) {
+    if (!v.isDouble()) return 0;
+    const double d = v.toDouble();
+    if (!std::isfinite(d)) return 0;
+    if (d < 0.0) return 0;
+    if (d >= 9223372036854775808.0) return 0;
+    return static_cast<qint64>(d);
+}
+
 qint64 PlexBackend::jwtExpClaim(const QString &jwt) {
     QStringList parts = jwt.split('.');
     if (parts.size() < 2) return 0;
@@ -304,7 +439,7 @@ qint64 PlexBackend::jwtExpClaim(const QString &jwt) {
         parts[1].toLatin1(),
         QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
     QJsonObject obj = QJsonDocument::fromJson(payload).object();
-    return static_cast<qint64>(obj["exp"].toDouble());
+    return jwtExpToQint64(obj["exp"]);
 }
 
 QString PlexBackend::jwtUserIdClaim(const QString &jwt) {
@@ -323,25 +458,40 @@ QString PlexBackend::jwtUserIdClaim(const QString &jwt) {
 // ---------------------------------------------------------------------------
 
 void PlexBackend::refreshJwt(std::function<void(bool ok)> callback) {
-    if (m_refreshInFlight) { callback(false); return; }
+    // A second caller gets the historical immediate false. Leave guard,
+    // generation and watchdog untouched: the first exchange still owns them.
+    if (m_refreshInFlight) {
+        qDebug("[PlexBackend] JWT refresh already in flight; rejecting concurrent call");
+        callback(false);
+        return;
+    }
+
+    ++m_refreshGeneration;
+    const quint64 gen = m_refreshGeneration;
     m_refreshInFlight = true;
+    m_refreshCallback = std::move(callback);
+    m_authReply = nullptr;
+    m_authWatchdog.start(m_authWatchdogMs);
 
     // Step 1: get nonce
     auto *nonceReply = plexGet(QUrl(PLEX_TV + "/api/v2/auth/nonce"), {});
-    connect(nonceReply, &QNetworkReply::finished, this, [this, nonceReply, callback]() {
+    m_authReply = nonceReply;
+    connect(nonceReply, &QNetworkReply::finished, this,
+            [this, nonceReply, gen]() {
         nonceReply->deleteLater();
+        if (gen != m_refreshGeneration) return; // watchdog already finalized
+        if (m_authReply == nonceReply) m_authReply = nullptr;
+
         if (nonceReply->error() != QNetworkReply::NoError) {
             qWarning("[PlexBackend] JWT refresh: nonce request failed");
-            m_refreshInFlight = false;
-            callback(false);
+            finishRefresh(gen, false);
             return;
         }
         QString nonce = QJsonDocument::fromJson(nonceReply->readAll())
                         .object()["nonce"].toString();
         if (nonce.isEmpty()) {
             qWarning("[PlexBackend] JWT refresh: empty nonce");
-            m_refreshInFlight = false;
-            callback(false);
+            finishRefresh(gen, false);
             return;
         }
 
@@ -352,8 +502,7 @@ void PlexBackend::refreshJwt(std::function<void(bool ok)> callback) {
         if (!pkey || kid.isEmpty()) {
             qWarning("[PlexBackend] JWT refresh: no private key or key ID");
             if (pkey) EVP_PKEY_free(pkey);
-            m_refreshInFlight = false;
-            callback(false);
+            finishRefresh(gen, false);
             return;
         }
         QString deviceJwt = buildDeviceJwt(pkey, kid, nonce);
@@ -365,20 +514,24 @@ void PlexBackend::refreshJwt(std::function<void(bool ok)> callback) {
         auto *tokenReply = plexPostJson(
             QUrl(PLEX_TV + "/api/v2/auth/token"), {},
             QJsonDocument(body).toJson(QJsonDocument::Compact));
-        connect(tokenReply, &QNetworkReply::finished, this, [this, tokenReply, callback]() {
+        m_authReply = tokenReply;
+        connect(tokenReply, &QNetworkReply::finished, this,
+                [this, tokenReply, gen]() {
             tokenReply->deleteLater();
-            m_refreshInFlight = false;
+            if (gen != m_refreshGeneration) return; // watchdog already finalized
+            if (m_authReply == tokenReply) m_authReply = nullptr;
+
             if (tokenReply->error() != QNetworkReply::NoError) {
                 qWarning("[PlexBackend] JWT refresh: token exchange failed: %s",
                          qPrintable(tokenReply->errorString()));
-                callback(false);
+                finishRefresh(gen, false);
                 return;
             }
             QString newJwt = QJsonDocument::fromJson(tokenReply->readAll())
                              .object()["auth_token"].toString();
             if (newJwt.isEmpty()) {
                 qWarning("[PlexBackend] JWT refresh: empty token in response");
-                callback(false);
+                finishRefresh(gen, false);
                 return;
             }
             qint64 exp = jwtExpClaim(newJwt);
@@ -389,9 +542,31 @@ void PlexBackend::refreshJwt(std::function<void(bool ok)> callback) {
             if (!uid.isEmpty()) a["account_user_id"] = uid;
             saveAuth(a);
             qDebug("[PlexBackend] JWT refreshed, exp=%lld", static_cast<long long>(exp));
-            callback(true);
+            finishRefresh(gen, true);
         });
     });
+}
+
+void PlexBackend::finishRefresh(quint64 gen, bool ok) {
+    if (gen != m_refreshGeneration) return; // stale exchange, already finalized
+    m_authWatchdog.stop();
+    m_authReply = nullptr;
+    m_refreshInFlight = false;               // ALWAYS before the callback
+    auto cb = std::move(m_refreshCallback);
+    m_refreshCallback = nullptr;
+    if (cb) cb(ok);                          // exactly once
+}
+
+void PlexBackend::onAuthWatchdogTimeout() {
+    if (!m_refreshInFlight) return;
+    ++m_refreshGeneration;                   // invalidate both finished lambdas
+    if (auto *r = m_authReply.data()) {
+        m_authReply = nullptr;
+        r->abort();                          // finished fires, sees stale gen
+        r->deleteLater();
+    }
+    qWarning("[PlexBackend] JWT refresh timed out after %d ms", m_authWatchdogMs);
+    finishRefresh(m_refreshGeneration, false); // guard clear + callback(false)
 }
 
 void PlexBackend::checkAndRefreshOnStartup(std::function<void()> callback) {
@@ -412,7 +587,7 @@ void PlexBackend::checkAndRefreshOnStartup(std::function<void()> callback) {
     }
 
     // Check expiry
-    qint64 exp = static_cast<qint64>(auth["jwt_exp"].toDouble());
+    qint64 exp = jwtExpToQint64(auth["jwt_exp"]);
     if (exp == 0) exp = jwtExpClaim(token);
     qint64 now = QDateTime::currentSecsSinceEpoch();
 
@@ -436,7 +611,12 @@ void PlexBackend::checkAndRefreshOnStartup(std::function<void()> callback) {
         });
     };
 
-    if (exp == 0 || now >= exp - 86400) {
+    // PLEX-JWT-EXP-CAST-UB-01: both exp sources above go through
+    // jwtExpToQint64, so exp is bounded to [0, INT64_MAX]. Clamp the 24h
+    // horizon explicitly so the subtraction can never wrap even if a future
+    // source bypasses the helper.
+    const qint64 refreshAfter = exp > 86400 ? exp - 86400 : 0;
+    if (exp == 0 || now >= refreshAfter) {
         // Expired or within 24h — refresh proactively, then verify
         refreshJwt([proceed](bool) { proceed(); });
     } else {
@@ -482,6 +662,7 @@ void PlexBackend::handle498(std::function<void()> retryOp) {
     if (m_refreshInFlight) {
         // A refresh is already running; once it finishes it will call the retry
         // via the original invoker. This call is a no-op to avoid stacking retries.
+        qDebug("[PlexBackend] concurrent 498 dropped while JWT refresh in flight");
         return;
     }
     refreshJwt([this, retryOp](bool ok) {
@@ -800,6 +981,37 @@ QString PlexBackend::msToDisplay(int ms) {
     return QStringLiteral("%1MIN").arg(mins);
 }
 
+static QStringList plexTags(const QJsonObject &m, const char *key) {
+    QStringList out;
+    for (const QJsonValue &v : m[QLatin1String(key)].toArray()) {
+        const QString tag = v.toObject()["tag"].toString();
+        if (!tag.isEmpty()) out << tag;
+    }
+    return out;
+}
+
+static QStringList plexStudios(const QJsonObject &m) {
+    // Plex library rows carry the producing studio as a bare lowercase string
+    // attribute ("studio": "Orion-Nova Productions"); older Drive-style rows
+    // may use a capitalized "Studio" or a [{tag}] array. Read any of them.
+    QStringList out;
+    auto push = [&out](const QString &s) {
+        const QString t = s.trimmed();
+        if (!t.isEmpty() && !out.contains(t)) out << t;
+    };
+    auto read = [&](const QJsonValue &v) {
+        if (v.isString()) { push(v.toString()); return; }
+        if (!v.isArray()) return;
+        for (const QJsonValue &e : v.toArray()) {
+            if (e.isString()) push(e.toString());
+            else if (e.isObject()) push(e.toObject().value(QLatin1String("tag")).toString());
+        }
+    };
+    read(m[QLatin1String("studio")]);
+    read(m[QLatin1String("Studio")]);
+    return out;
+}
+
 QVariantMap PlexBackend::formatItem(const QJsonObject &m) const {
     return QVariantMap{
         {"ratingKey",              m["ratingKey"].toString()},
@@ -827,7 +1039,30 @@ QVariantMap PlexBackend::formatItem(const QJsonObject &m) const {
         {"leafCount",              m["leafCount"].toInt()},
         {"viewedLeafCount",        m["viewedLeafCount"].toInt()},
         {"originallyAvailableAt",  m["originallyAvailableAt"].toString()},
+        {"genres",                 plexTags(m, "Genre")},
+        {"studios",                plexStudios(m)},
+        {"collections",            plexTags(m, "Collection")},
+        {"thumb",                  m["thumb"].toString()},
+        {"parentThumb",            m["parentThumb"].toString()},
+        {"grandparentThumb",       m["grandparentThumb"].toString()},
     };
+}
+
+QString PlexBackend::image_url(const QString &thumb, int width, int height) const {
+    const QString path = thumb.trimmed();
+    if (path.isEmpty()) return {};
+    const QString uri   = serverUrl();
+    const QString token = serverToken();
+    if (uri.isEmpty() || token.isEmpty()) return {};
+
+    QUrlQuery q;
+    q.addQueryItem("width",  QString::number(qBound(16, width,  1920)));
+    q.addQueryItem("height", QString::number(qBound(16, height, 1080)));
+    q.addQueryItem("minSize", QStringLiteral("1"));
+    q.addQueryItem("upscale", QStringLiteral("1"));
+    q.addQueryItem("url", path);
+    q.addQueryItem("X-Plex-Token", token);
+    return uri + QStringLiteral("/photo/:/transcode?") + q.query(QUrl::FullyEncoded);
 }
 
 void PlexBackend::flattenSeasons(const QVariantList &rawItems,
@@ -929,9 +1164,28 @@ QVariantList PlexBackend::get_switchable_servers() {
     return list;
 }
 
+// A playback URL is worth logging -- it is the only way to tell afterwards
+// whether a title direct-played or was transcoded -- but it can carry a token,
+// so the token never reaches the journal.
+static QString loggableUrl(QString u) {
+    const int i = u.indexOf(QLatin1String("X-Plex-Token="));
+    if (i < 0) return u;
+    const int j = u.indexOf(QLatin1Char('&'), i);
+    return u.left(i + 13) + QStringLiteral("<redacted>") + (j < 0 ? QString() : u.mid(j));
+}
+
 void PlexBackend::build_stream_url(const QString &ratingKey,
                                    const QString &partKey,
                                    const QString &sessionId) {
+    build_stream_url(ratingKey, partKey, sessionId,
+                     int(StreamFlow::None), 0);
+}
+
+void PlexBackend::build_stream_url(const QString &ratingKey,
+                                   const QString &partKey,
+                                   const QString &sessionId,
+                                   int flow, quint64 generation) {
+    Q_UNUSED(ratingKey); // kept for the QML call-site's positional arity; stream URL is built from partKey+session
     QString uri = serverUrl();
     QString token = serverToken();
     // Cloud-hosted extras have part keys that already carry a query string
@@ -941,8 +1195,10 @@ void PlexBackend::build_stream_url(const QString &ratingKey,
                 + (partKey.contains('?') ? "&" : "?")
                 + "X-Plex-Client-Identifier="   + clientId()
                 + "&X-Plex-Session-Identifier=" + sessionId;
-    qDebug() << "[Plex] Playback: DIRECT PLAY";
-    emit streamUrlReady(url, token);
+    qInfo("[Plex] playback DIRECT for %s -> %s",
+          qPrintable(ratingKey), qPrintable(loggableUrl(url)));
+    if (flow == int(StreamFlow::None)) emit streamUrlReady(url, token);
+    else emit streamUrlReadyTagged(url, token, flow, generation);
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1229,11 @@ void PlexBackend::start_pin_auth() {
         emit pinReady(code, m_pendingPinId);
         m_pollTimer->start();
     });
+}
+
+void PlexBackend::stop_pin_auth() {
+    m_pollTimer->stop();
+    m_pendingPinId.clear();
 }
 
 void PlexBackend::pollPinTick() {
@@ -1552,20 +1813,32 @@ void PlexBackend::load_library_all(const QString &sectionId) {
     QUrl url(uri + "/library/sections/" + sectionId + "/all");
     QUrlQuery q; q.addQueryItem("sort","titleSort"); url.setQuery(q);
     auto *reply = plexGet(url, token);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, sectionId]() {
-        reply->deleteLater();
-        if (reply->error() != QNetworkReply::NoError) {
-            if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 498) {
-                handle498([this, sectionId]{ load_library_all(sectionId); }); return;
-            }
-            emit errorOccurred("LOAD LIBRARY FAILED: " + reply->errorString()); return;
+
+    // Stream and cap before parsing: on rejection a typed errorOccurred has
+    // already gone out and the reply is aborted, so no partial model is built.
+    bool bodyOk = false;
+    const QByteArray body = readCappedReply(reply, &bodyOk);
+    reply->deleteLater();
+    if (!bodyOk) return;
+
+    if (reply->error() != QNetworkReply::NoError) {
+        if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 498) {
+            handle498([this, sectionId]{ load_library_all(sectionId); }); return;
         }
-        QJsonArray metadata = QJsonDocument::fromJson(reply->readAll())
-                              .object()["MediaContainer"].toObject()["Metadata"].toArray();
-        QVariantList items;
-        for (const auto &mv : metadata) items.append(formatItem(mv.toObject()));
-        flattenSeasons(items, [this](const QVariantList &flat) { emit itemsLoaded(flat); });
-    });
+        emit errorOccurred("LOAD LIBRARY FAILED: " + plexNetworkErrorText(reply)); return;
+    }
+    QJsonArray metadata = QJsonDocument::fromJson(body)
+                          .object()["MediaContainer"].toObject()["Metadata"].toArray();
+    // O(1) check before the expensive formatItem/flattenSeasons pass, which is
+    // what blocked the GUI thread for ~2 s on the 12,000-item known-bad body.
+    if (metadata.size() > kPlexMaxMetadataItems) {
+        emit errorOccurred("LOAD LIBRARY FAILED: " +
+                           plexErrorText(PlexError::ItemLimitExceeded));
+        return;
+    }
+    QVariantList items;
+    for (const auto &mv : metadata) items.append(formatItem(mv.toObject()));
+    flattenSeasons(items, [this](const QVariantList &flat) { emit itemsLoaded(flat); });
 }
 
 void PlexBackend::load_collections(const QString &sectionId) {
@@ -1584,8 +1857,11 @@ void PlexBackend::load_collections(const QString &sectionId) {
         QVariantList items;
         for (const auto &mv : metadata) {
             QJsonObject m = mv.toObject();
+            // childCount so a picker can say how much is in it before you pick.
             items.append(QVariantMap{{"ratingKey",m["ratingKey"].toString()},
-                                     {"title",m["title"].toString().toUpper()},{"type","collection"}});
+                                     {"title",m["title"].toString().toUpper()},
+                                     {"childCount",m["childCount"].toInt()},
+                                     {"type","collection"}});
         }
         emit collectionsLoaded(items);
     });
@@ -1629,7 +1905,9 @@ void PlexBackend::load_playlists(const QString &sectionId) {
         for (const auto &mv : metadata) {
             QJsonObject m = mv.toObject();
             items.append(QVariantMap{{"ratingKey",m["ratingKey"].toString()},
-                                     {"title",m["title"].toString().toUpper()},{"type","playlist"}});
+                                     {"title",m["title"].toString().toUpper()},
+                                     {"leafCount",m["leafCount"].toInt()},
+                                     {"type","playlist"}});
         }
         emit playlistsLoaded(items);
     });
@@ -1888,6 +2166,7 @@ QVariantMap PlexBackend::buildItemDetail(const QJsonObject &meta) const {
                                        {"selected",false},{"imageSubtitle",false}});
     QString selectedAudio, selectedSubtitle = "0";
     QString videoCodec;
+    int srcW = 0, srcH = 0;
 
     for (const auto &sv : streams) {
         QJsonObject s = sv.toObject();
@@ -1900,6 +2179,10 @@ QVariantMap PlexBackend::buildItemDetail(const QJsonObject &meta) const {
         QString codec = s["codec"].toString().toLower();
         if (st == 1) {
             videoCodec = codec;
+            // Source display dimensions (PMS reports rotated metadata where
+            // width > height; the decision uses the shorter edge either way).
+            srcW = s["width"].toInt();
+            srcH = s["height"].toInt();
         } else if (st == 2) {
             audioStreams.append(QVariantMap{{"id",sid},{"displayTitle",title},{"language",lang}});
             if (s["selected"].toBool() && selectedAudio.isEmpty())
@@ -1908,7 +2191,7 @@ QVariantMap PlexBackend::buildItemDetail(const QJsonObject &meta) const {
             bool isImage = IMAGE_SUB_CODECS.contains(codec);
             QString subKey = s["key"].toString();
             QString subUrl = subKey.isEmpty() ? "" : uri + subKey;
-            subtitleStreams.append(QVariantMap{{"id",sid},{"displayTitle",title},{"language",lang},{"imageSubtitle",isImage},{"subUrl",subUrl}});
+            subtitleStreams.append(QVariantMap{{"id",sid},{"displayTitle",title},{"language",lang},{"imageSubtitle",isImage},{"subUrl",subUrl},{"forced",s["forced"].toBool()}});
             if (s["selected"].toBool() && selectedSubtitle == "0")
                 selectedSubtitle = sid;
         }
@@ -1916,8 +2199,11 @@ QVariantMap PlexBackend::buildItemDetail(const QJsonObject &meta) const {
     if (selectedAudio.isEmpty() && !audioStreams.isEmpty())
         selectedAudio = audioStreams[0].toMap()["id"].toString();
 
-    bool forceTranscode = (videoQuality() != "auto");
+    // Resolution-aware decision: the selected ladder direct-plays sources at or
+    // below its resolution class and transcodes anything above it.
+    const bool forceTranscode = PlexQuality::shouldTranscode(videoQuality(), srcW, srcH);
     qDebug() << "[Plex] Item detail loaded — codec:" << videoCodec
+             << "| source:" << srcW << QChar('x') << srcH
              << "| quality:" << videoQuality()
              << "| playback:" << (forceTranscode ? "transcode" : "direct play");
     int duration = meta["duration"].toInt();
@@ -2521,16 +2807,11 @@ void PlexBackend::resolve_card_queue(const QString &ref) {
     });
 }
 
-void PlexBackend::request_transcode(const QString &ratingKey, const QString &partKey,
-                                    const QString &sessionId,
-                                    const QString &audioId, const QString &subtitleId,
-                                    int offsetMs) {
-    QString uri   = serverUrl();
-    QString token = serverToken();
-    QString quality = videoQuality();
-
-    qDebug() << "[Plex] Playback: TRANSCODE — full re-encode, quality cap:" << quality << "kbps";
-    QUrl url(uri + "/video/:/transcode/universal/start.m3u8");
+// The query the decision and the stream request share.
+static QUrlQuery transcodeQuery(const QString &ratingKey, const QString &sessionId,
+                                const QString &quality, const QString &clientId,
+                                const QString &audioId, const QString &subtitleId,
+                                int offsetMs) {
     QUrlQuery q;
     q.addQueryItem("hasMDE",      "1");
     q.addQueryItem("path",        "/library/metadata/" + ratingKey);
@@ -2549,7 +2830,7 @@ void PlexBackend::request_transcode(const QString &ratingKey, const QString &par
     // target codecs/containers. This is separate from the X-Plex-Platform header
     // (which identifies the calling application for auth/logging purposes).
     q.addQueryItem("X-Plex-Platform", "Chrome");
-    q.addQueryItem("X-Plex-Client-Identifier", clientId());
+    q.addQueryItem("X-Plex-Client-Identifier", clientId);
     if (offsetMs > 0)
         q.addQueryItem("offset", QString::number(offsetMs / 1000));
     if (!audioId.isEmpty())
@@ -2558,7 +2839,62 @@ void PlexBackend::request_transcode(const QString &ratingKey, const QString &par
         q.addQueryItem("subtitleStreamID", subtitleId);
         q.addQueryItem("subtitles", "burn");
     }
-    url.setQuery(q);
+    return q;
+}
+
+void PlexBackend::request_transcode(const QString &ratingKey, const QString &partKey,
+                                    const QString &sessionId,
+                                    const QString &audioId, const QString &subtitleId,
+                                    int offsetMs) {
+    request_transcode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                      int(StreamFlow::None), 0);
+}
+
+void PlexBackend::request_transcode(const QString &ratingKey, const QString &partKey,
+                                    const QString &sessionId,
+                                    const QString &audioId, const QString &subtitleId,
+                                    int offsetMs, int flow, quint64 generation) {
+    const QString uri = serverUrl(), token = serverToken(), quality = videoQuality();
+    qInfo("[Plex] playback TRANSCODE for %s at offset %d s, cap %s kbps",
+          qPrintable(ratingKey), offsetMs / 1000, qPrintable(quality));
+
+    // hasMDE=1 promises the server the client consults the Media Decision
+    // Engine itself; skip it and the server reuses its last decision for this
+    // client, made before any subtitle was chosen. The stream is asked for
+    // whatever the decision returns -- a pre-flight must not cost the viewer
+    // the programme.
+    QUrl decide(uri + "/video/:/transcode/universal/decision");
+    decide.setQuery(transcodeQuery(ratingKey, sessionId, quality, clientId(),
+                                   audioId, subtitleId, offsetMs));
+    QNetworkRequest dreq = plexRequest(decide, token);
+    dreq.setRawHeader("X-Plex-Platform", "Chrome");
+    auto *decision = m_nam->get(dreq);
+    ignoreSslErrors(decision);
+    connect(decision, &QNetworkReply::finished, this,
+            [this, decision, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+             flow, generation]() {
+        decision->deleteLater();
+        startTranscode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                       flow, generation);
+    });
+}
+
+void PlexBackend::startTranscode(const QString &ratingKey, const QString &partKey,
+                                 const QString &sessionId,
+                                 const QString &audioId, const QString &subtitleId,
+                                 int offsetMs) {
+    startTranscode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                   int(StreamFlow::None), 0);
+}
+
+void PlexBackend::startTranscode(const QString &ratingKey, const QString &partKey,
+                                 const QString &sessionId,
+                                 const QString &audioId, const QString &subtitleId,
+                                 int offsetMs, int flow, quint64 generation) {
+    const QString uri = serverUrl(), token = serverToken(), quality = videoQuality();
+    QUrl url(uri + "/video/:/transcode/universal/start.m3u8");
+    url.setQuery(transcodeQuery(ratingKey, sessionId, quality, clientId(),
+                                audioId, subtitleId, offsetMs));
 
     // Build the request with Chrome as the platform in the header too, so it
     // matches the query param. Plex uses the Chrome profile for transcoding.
@@ -2567,12 +2903,15 @@ void PlexBackend::request_transcode(const QString &ratingKey, const QString &par
     auto *reply = m_nam->get(req);
     ignoreSslErrors(reply);
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, token, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs]() {
+            [this, reply, token, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+             flow, generation]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 498) {
-                handle498([this, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs]{
-                    request_transcode(ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs);
+                handle498([this, ratingKey, partKey, sessionId, audioId, subtitleId, offsetMs,
+                           flow, generation]{
+                    request_transcode(ratingKey, partKey, sessionId, audioId, subtitleId,
+                                      offsetMs, flow, generation);
                 }); return;
             }
             emit errorOccurred("TRANSCODE FAILED: " + reply->errorString()); return;
@@ -2594,13 +2933,15 @@ void PlexBackend::request_transcode(const QString &ratingKey, const QString &par
         } else {
             streamUrl = reply->url().toString();
         }
-        qDebug() << "[Plex] Transcode stream URL for mpv:" << streamUrl;
-        emit streamUrlReady(streamUrl, token);
+        qInfo("[Plex] transcode stream for mpv: %s", qPrintable(loggableUrl(streamUrl)));
+        if (flow == int(StreamFlow::None)) emit streamUrlReady(streamUrl, token);
+        else emit streamUrlReadyTagged(streamUrl, token, flow, generation);
     });
 }
 
 void PlexBackend::update_timeline(const QString &ratingKey, const QString &partKey,
                                   const QString &state, int timeMs, int durationMs) {
+    Q_UNUSED(partKey); // the /timeline call addresses the item by ratingKey; partKey kept for the QML call-site's arity
     QString uri = serverUrl(), token = serverToken();
     QUrl url(uri + "/:/timeline");
     QUrlQuery q;
@@ -2622,7 +2963,10 @@ void PlexBackend::set_audio_stream(const QString &streamId, const QString &partI
     QUrl url(uri + "/library/parts/" + partId);
     QUrlQuery q; q.addQueryItem("audioStreamID", streamId); url.setQuery(q);
     auto *reply = plexPut(url, token);
-    connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, partId]() {
+        reply->deleteLater();
+        emit audioStreamSet(partId);
+    });
 }
 
 void PlexBackend::set_subtitle_stream(const QString &streamId, const QString &partId) {
@@ -2630,7 +2974,10 @@ void PlexBackend::set_subtitle_stream(const QString &streamId, const QString &pa
     QUrl url(uri + "/library/parts/" + partId);
     QUrlQuery q; q.addQueryItem("subtitleStreamID", streamId); url.setQuery(q);
     auto *reply = plexPut(url, token);
-    connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, partId]() {
+        reply->deleteLater();
+        emit subtitleStreamSet(partId);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2858,6 +3205,37 @@ void PlexBackend::update_live_timeline(const QString &state) {
     if (state == "stopped") m_liveTimelineKey.clear();
 }
 
+QString PlexBackend::video_quality() const {
+    return videoQuality();
+}
+
+void PlexBackend::stop_transcode(const QString &sessionId) {
+    if (sessionId.isEmpty()) return;
+    QString uri = serverUrl(), token = serverToken();
+    QUrl url(uri + "/video/:/transcode/universal/stop");
+    QUrlQuery q;
+    q.addQueryItem("session", sessionId);
+    q.addQueryItem("X-Plex-Client-Identifier", clientId());
+    url.setQuery(q);
+    auto *reply = plexGet(url, token);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, sessionId]() {
+        reply->deleteLater();
+        emit transcodeStopped(sessionId);
+    });
+}
+
+void PlexBackend::ping_transcode(const QString &sessionId) {
+    if (sessionId.isEmpty()) return;
+    QString uri = serverUrl(), token = serverToken();
+    QUrl url(uri + "/video/:/transcode/universal/ping");
+    QUrlQuery q;
+    q.addQueryItem("session", sessionId);
+    q.addQueryItem("X-Plex-Client-Identifier", clientId());
+    url.setQuery(q);
+    auto *reply = plexGet(url, token);
+    connect(reply, &QNetworkReply::finished, reply, &QObject::deleteLater);
+}
+
 void PlexBackend::stop_live_session(const QString &sessionId) {
     QString uri = serverUrl(), token = serverToken();
     // Stop the universal transcode consuming the tuner. Also report the timeline
@@ -2904,10 +3282,10 @@ void PlexBackend::getServers() {
 
 void PlexBackend::getVideoQualities() {
     QVariantList options = {
-        QVariantMap{{"id","auto"}, {"label","Direct Play"}},
-        QVariantMap{{"id","8000"}, {"label","8 Mbps (1080p)"}},
-        QVariantMap{{"id","4000"}, {"label","4 Mbps (720p)"}},
-        QVariantMap{{"id","2000"}, {"label","2 Mbps (480p)"}},
+        QVariantMap{{"id","auto"}, {"label","Direct Play (always)"}},
+        QVariantMap{{"id","8000"}, {"label","Above 1080p: transcode"}},
+        QVariantMap{{"id","3000"}, {"label","Above 720p: transcode"}},
+        QVariantMap{{"id","1500"}, {"label","Above 480p: transcode"}},
     };
     emit dynamicOptionsReady("video_quality", options);
 }

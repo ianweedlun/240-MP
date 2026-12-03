@@ -11,6 +11,12 @@
       "default": "OFF"
     },
     {
+      "key": "location",
+      "label": "Location",
+      "type": "location_picker",
+      "description": "Dial the coordinates (LAT, LNG) and OK commits: written as the primary line of weather_location.txt, forecast re-resolves live. Place names stay conf-file only"
+    },
+    {
       "key": "displays",
       "label": "Displays",
       "type": "multiselect_submenu",
@@ -29,14 +35,21 @@
       "key": "units",
       "label": "Units",
       "type": "list_single",
-      "options": ["Metric", "US"],
+      "options": [
+        "Metric",
+        "US"
+      ],
       "default": "Metric"
     },
     {
       "key": "screen_time",
       "label": "Screen Time",
       "type": "list_single",
-      "options": ["10 SEC", "30 SEC", "60 SEC"],
+      "options": [
+        "10 SEC",
+        "30 SEC",
+        "60 SEC"
+      ],
       "default": "10 SEC",
       "description": "How long each screen stays up before the loop advances"
     },
@@ -44,7 +57,10 @@
       "key": "hours_format",
       "label": "Hours Format",
       "type": "list_single",
-      "options": ["24-hour", "12-hour"],
+      "options": [
+        "24-hour",
+        "12-hour"
+      ],
       "default": "24-hour"
     }
   ]

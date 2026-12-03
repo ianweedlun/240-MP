@@ -17,6 +17,64 @@ Item {
     readonly property real lineSize: root.sh * 0.05 //24
     readonly property real lineGap:  root.sh * 0.0138021 //6.625
 
+    // Ordered row set: always-present rows first, then honest-absent ones
+    // (the air-quality/UV APIs don't cover every region). The status-bar
+    // ticker no longer carries this set (it duplicated the screen); this
+    // view is the single renderer for current-conditions rows.
+    function rowTexts() {
+        var w = screen.wx
+        // Must-show rows (air quality/UV) lead the column: the old prefix
+        // order cut them at Pi CRT height (480 px). Nice-to-have rows
+        // (humidity/dew/pressure/wind/visibility) follow in natural order.
+        var out = []
+        if (w.airQuality !== undefined) out.push("AIR QUALITY: " + (w.airQuality || ""))
+        if (w.uvIndex !== undefined) out.push("UV INDEX: " + (w.uvIndex || ""))
+        out.push("HUMIDITY: " + (w.humidity || ""),
+                 "DEWPOINT: " + (w.dewPoint || ""),
+                 "PRESSURE: " + (w.pressure || ""),
+                 "WIND: " + (w.wind || ""),
+                 "VISIBILITY: " + (w.visibility || ""))
+        return out
+    }
+
+    // Wrap-aware vertical reservation. Qt 6 has no Item.clipContent (the
+    // first fix attempt threw "Cannot assign to non-existent property" in the
+    // journal and blanked the view), so rows are CONTAINED BY BUDGET: a row
+    // that would wrap reserves two slots, following rows shift down, and the
+    // Measure with the same font the rows use. A fixed "1em per character"
+    // estimate was wildly pessimistic for the pixel font: "AIR QUALITY: 57
+    // MODERATE" was reserved as two lines even though it renders on one. That
+    // stole a slot from PRESSURE in US units only, because the US AQ label is
+    // two characters longer than the metric one — the unit-dependent blank
+    // row Ian saw on the Pi. TextMetrics measures the real advance width, so
+    // each row reserves exactly the space it occupies in either unit mode.
+    TextMetrics {
+        id: rowMetrics
+        font.family: root.globalFont
+        font.pixelSize: screen.lineSize
+    }
+    function reservedLines(i) {
+        rowMetrics.text = rowTexts()[i]
+        return rowMetrics.implicitWidth > rowArea.width ? 2 : 1
+    }
+    function reservedOffset(idx) {
+        var y = 0
+        for (var i = 0; i < idx; ++i)
+            y += reservedLines(i) * (screen.lineSize + screen.lineGap)
+        return y
+    }
+    function rowFit() {
+        // Height budget: prefix of the (priority-ordered) row list that fits.
+        var used = 0, fit = 0
+        var lineH = screen.lineSize + screen.lineGap
+        for (var i = 0; i < rowTexts().length; ++i) {
+            used += reservedLines(i) * lineH
+            if (used > rowArea.height) break
+            fit++
+        }
+        return fit
+    }
+
     Text {
         id: title
         text: "CURRENTLY IN " + screen.locationName
@@ -74,42 +132,29 @@ Item {
         font.pixelSize: root.sh * 0.0875 //42
     }
 
-    Column {
+    // Data-line area: bottom-bounded to the screen; rows past the vertical
+    // budget are hidden instead of overrunning into the status bar (the z-
+    // fighting on Pi screenshots came from an unbounded row set).
+    Item {
+        id: rowArea
         anchors.top: conditions.bottom
         anchors.topMargin: root.sh * 0.0395833 //19
         anchors.left: parent.left
         anchors.right: parent.right
-        spacing: screen.lineGap
+        anchors.bottom: parent.bottom
 
-        Text {
-            text: "HUMIDITY: " + (screen.wx.humidity || "")
-            color: root.primaryColor
-            font.family: root.globalFont
-            font.pixelSize: screen.lineSize
-        }
-        Text {
-            text: "DEWPOINT: " + (screen.wx.dewPoint || "")
-            color: root.primaryColor
-            font.family: root.globalFont
-            font.pixelSize: screen.lineSize
-        }
-        Text {
-            text: "PRESSURE: " + (screen.wx.pressure || "")
-            color: root.primaryColor
-            font.family: root.globalFont
-            font.pixelSize: screen.lineSize
-        }
-        Text {
-            text: "WIND: " + (screen.wx.wind || "")
-            color: root.primaryColor
-            font.family: root.globalFont
-            font.pixelSize: screen.lineSize
-        }
-        Text {
-            text: "VISIBILITY: " + (screen.wx.visibility || "")
-            color: root.primaryColor
-            font.family: root.globalFont
-            font.pixelSize: screen.lineSize
+        Repeater {
+            model: Math.min(screen.rowTexts().length, screen.rowFit())
+            Text {
+                x: 0
+                text: screen.rowTexts()[index]
+                y: screen.reservedOffset(index)
+                width: rowArea.width
+                wrapMode: Text.WordWrap
+                color: root.primaryColor
+                font.family: root.globalFont
+                font.pixelSize: screen.lineSize
+            }
         }
     }
 }
