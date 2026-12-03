@@ -128,9 +128,12 @@ expect 'payload without the binary => no anchor' 'anchor md5' "$(field "$OUT" AN
 contains 'payload without the binary => reason names the member' \
     "$(field "$OUT" ANCHOR_WHY)" './usr/local/bin/240mp'
 
-# 7. The source label round-trips verbatim (rc lane labels contain a space+sha12).
+# 7. The RC lane: a sha whose only artifact is pi-rc-tarball-<sha12> (no CI
+#    build.zip at all) must still anchor on the binary inside the tarball, and
+#    the source label round-trips verbatim (rc labels contain a space+sha12).
 mkdeploy "$WORK/t7" "$BODY_INSTALLED"
 OUT=$(bash "$HELPER" "$WORK/t7" 'rc-tarball pi-rc-tarball-00080e964f15' 2>&1)
+expect 'rc tarball only => payload md5' 'anchor md5' "$(field "$OUT" ANCHOR_MD5)" "$MD5_INSTALLED"
 expect 'rc label round-trips' 'source label' "$(field "$OUT" ANCHOR_SRC)" \
     'rc-tarball pi-rc-tarball-00080e964f15'
 
