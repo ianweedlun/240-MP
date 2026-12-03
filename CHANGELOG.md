@@ -4,6 +4,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Fixed — CI: the VC top-up stall gate measures the stall instead of sampling a timer (macOS lane)
+- Root cause: `vc-topup-negative`'s FIXED column asserted `heartbeat_max_lateness_ms <= canary + 20`. That value comes from a 100 ms `QTimer` sampling the event loop, so it measures scheduler noise as much as a blocked GUI thread. On the macOS x64 runner the green arm's loop misses the 20 ms budget while the call the gate exists to protect measures 0 ms, so the lane failed on timing noise: `FAIL: FIXED column: green heartbeat in budget`, with no numbers anywhere in the log.
+- Fix: the FIXED column now gates `top_up_ms`, the duration measured directly around `top_up_schedules()` on the calling thread. That is the product contract the defect was filed against, and it is portable across runner timer behaviour. Its budget is derived from the same instrument's canary rather than the heartbeat canary. The RED arm still asserts the pinned pre-fix body blocks for at least 40 ms (186-256 ms measured on the 10,000-schedule fixture), so the gate keeps its two-sided discrimination and the anti-weakening RED hash is unchanged.
+- Diagnostics: the canary, red and green readings of both instruments are printed on every run and recorded in `negative.json`, so a future failure names its numbers.
+- Validation: `vc-topup-negative` green locally with the new readings; full 135-test CTest suite re-run green.
+
 ### Fixed — Local state files: an oversized valid state file is no longer deleted as corrupt (STATE-OVERSIZE-VALID-CLOBBER-01)
 - Root cause: `JsonStateFile::load()` capped reads at a 64 KiB `READ_BUDGET`, decided `oversize = actualSize > READ_BUDGET`, but then folded `oversize` into the `ParseError` branch. A valid JSON state file larger than 64 KiB was therefore classified corrupt: `quarantineRaw()` copied a truncated 64 KiB + 26-byte `<path>.corrupt` and `QFile::remove()` deleted the live document. For `JellyfinBackend::loadConfig()` this returned `{}`, refusing to rewrite — the config was silently lost; for Jellyfin/Emby auth the next load saw `Missing` and minted a new deviceId, silently replacing the server-side grant.
 - Fix: an oversize file is now classified `Status::ReadError` immediately, before any parse, quarantine or delete. The live file is left byte-for-byte intact and no `<path>.corrupt` is created. `loadConfig()` already reported `ReadError` without rewriting, so no consumer change was needed.
