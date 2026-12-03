@@ -24,6 +24,11 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4.2.2
 
+      # The deploy wrapper decides whether a bad build can take the TV down.
+      # Its revert path is proven against a mock systemctl, not on the device.
+      - name: Deploy wrapper gate (crash reverts, corrupt tarball aborts)
+        run: bash scripts/tests/240mp-ci-deploy-test.sh
+
       - name: Every action ref is pinned to an exact tag
         run: |
           set -euo pipefail

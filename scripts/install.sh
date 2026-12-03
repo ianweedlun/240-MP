@@ -254,7 +254,14 @@ STOP_MARKER
 # Called by 240mp.service ExecStopPost. Discriminates a system stop (fresh
 # 240mp-mark stamp) from an app-driven exit (EXIT_STATUS = the app's code).
 m="$(cat /tmp/240mp-stop-marker 2>/dev/null || echo 0)"
-if [ -f /tmp/240mp-stop-marker ] && [ "$(( $(date +%s) - m ))" -le 30 ]; then
+w="$(cat /tmp/240mp-deploy-window 2>/dev/null || echo 0)"
+if [ -f /tmp/240mp-deploy-window ] && [ "$(( $(date +%s) - w ))" -le 900 ]; then
+    # A deploy is in flight or just finished. A build that starts and then
+    # crashes must NOT power the Pi off: an off, off-network device makes the
+    # automatic revert unreachable, and the owner loses the TV until someone
+    # walks over and presses power. The window is opened by 240mp-ci-deploy.
+    echo "[240mp-stop] deploy window active: Pi stays powered"
+elif [ -f /tmp/240mp-stop-marker ] && [ "$(( $(date +%s) - m ))" -le 30 ]; then
     echo "[240mp-stop] system stop/restart/kill: Pi stays powered"
 elif [ "${EXIT_STATUS:-}" = "10" ]; then
     systemctl start 240mp-terminal.service
