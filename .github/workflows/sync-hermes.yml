@@ -48,6 +48,13 @@ jobs:
             | grep -vE '^refs/remotes/origin/(HEAD|main|dev|beta)$' \
             | sed 's|^refs/remotes/origin/||')
 
+          # One branch failing must not abandon the rest. GitHub occasionally
+          # rejects a push with a storage error ("unable to write file .../pack",
+          # "unable to rename temporary '*.pack' file"); on 2026-12-03 that
+          # aborted the whole loop and every later branch stayed stale. Retry per
+          # branch, keep going, and fail the job at the end so the failure is
+          # still visible instead of silent.
+          FAILED=""
           for BRANCH in $BRANCHES; do
             git show-ref --verify --quiet "refs/remotes/origin/$BRANCH" || continue
 
@@ -63,11 +70,36 @@ jobs:
               continue
             fi
 
-            git checkout -B "$BRANCH" "origin/$BRANCH" 2>/dev/null || git checkout "$BRANCH"
+            if ! git checkout -B "$BRANCH" "origin/$BRANCH" 2>/dev/null; then
+              echo "$BRANCH: checkout failed — skipped"
+              FAILED="$FAILED $BRANCH"
+              continue
+            fi
 
             git show "origin/dev:.hermes.md" > .hermes.md
             git add .hermes.md
-            git commit -m "docs: sync .hermes.md from dev (auto-sync)"
-            git push origin "$BRANCH"
-            echo "$BRANCH: synced"
+            if git diff --cached --quiet; then
+              echo "$BRANCH: nothing to commit"
+              continue
+            fi
+            git commit -q -m "docs: sync .hermes.md from dev (auto-sync)"
+
+            PUSHED=0
+            for ATTEMPT in 1 2 3; do
+              if git push origin "$BRANCH"; then PUSHED=1; break; fi
+              echo "$BRANCH: push attempt $ATTEMPT failed — retrying"
+              sleep $((ATTEMPT * 5))
+            done
+            if [ "$PUSHED" = "1" ]; then
+              echo "$BRANCH: synced"
+            else
+              echo "$BRANCH: SYNC FAILED after 3 attempts"
+              FAILED="$FAILED $BRANCH"
+            fi
           done
+
+          if [ -n "$FAILED" ]; then
+            echo "branches left stale:$FAILED"
+            exit 1
+          fi
+          echo "all branches in sync"
