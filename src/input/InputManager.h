@@ -14,6 +14,9 @@ class QQuickWindow;
 class QKeyEvent;
 class QSocketNotifier;
 class AppCore;
+class DisplayHandoff;
+class RetroArchBackend;
+class VolumeManager;
 
 // Centralized gamepad input. SDL controller buttons/axes are mapped to a small
 // set of named actions (up/down/left/right/select/back/play_pause), and each
@@ -39,6 +42,20 @@ public:
 
     void setTargetWindow(QQuickWindow *window);
 
+    // Non-owned: main.cpp hands over the app's single DisplayHandoff so the
+    // input paths can tell when a fullscreen external process (RetroArch
+    // gameplay) has the screen; see the suppression rule in deliverPress().
+    void setDisplayHandoff(DisplayHandoff *handoff);
+    // Non-owned: the RetroArch backend, so the input paths can ask whether a
+    // game child process is running (the trustworthy fullscreen-game signal —
+    // DisplayHandoff records no owner where there is no VT/DRM dance to do).
+    void setGameObserver(class RetroArchBackend *backend);
+
+    // Non-owned: the app-wide volume owner (#34). Volume keys move the system
+    // mixer through it instead of going to whichever player happens to be
+    // running, so the level means the same thing in every view.
+    void setVolumeManager(VolumeManager *volume);
+
     bool gamepadConnected() const { return !m_controllers.isEmpty(); }
     QString lastInputDevice() const { return m_lastInputDevice; }
     QVariantMap hints() const { return m_hints; }
@@ -57,6 +74,12 @@ public:
     // pad's Back button can still cancel the overlay.
     Q_INVOKABLE void setRemapCapture(bool active);
 
+    // Modules that own media-key semantics themselves (e.g. the Weather view's
+    // volume OSD) disable interception for as long as they are up; the flag is
+    // restored on their Component.onDestruction. While false, HID media keys
+    // fall through eventFilter and QML sees the real QKeyEvent.
+    Q_INVOKABLE void setInterceptMediaKeys(bool intercept);
+
 signals:
     void gamepadConnectedChanged();
     void lastInputDeviceChanged();
@@ -64,7 +87,10 @@ signals:
     // Emitted instead of posting a key event when the Qt window is inactive
     // (fullscreen mpv holds OS focus on macOS, which clears QML active focus).
     // main.cpp connects this to MpvController::sendKey.
-    void mpvKeyRequested(const QString &key);
+    void mpvKeyRequested(const QString &key, bool autoRepeat);
+    // Key-up on the direct-IPC path: held-key coalesced seeks in MpvController
+    // end on release, so the release must cross too.
+    void mpvKeyReleased(const QString &key);
     // Capture-mode reporting (see setRemapCapture): a raw press on any of the
     // three remappable input paths — a real keyboard key (its Qt::Key), a
     // Consumer Control button (kEvdevKeyBase + Linux KEY_* code; Linux only,
@@ -89,7 +115,12 @@ private slots:
 #endif
 
 private:
-    enum class Action { None, Up, Down, Left, Right, Select, Back, PlayPause };
+    enum class Action { None, Up, Down, Left, Right, Select, Back, PlayPause,
+                        ChannelUp, ChannelDown };
+
+    DisplayHandoff *m_handoff = nullptr;   // non-owned, set by main.cpp
+    VolumeManager *m_volume = nullptr;  // non-owned, set by main.cpp
+    RetroArchBackend *m_raBackend = nullptr; // non-owned, set by main.cpp
 
     void initSdl();
     void openController(int deviceIndex);
@@ -117,6 +148,9 @@ private:
     void updateHints();
     QString labelForButton(int button) const;
     static int qtKeyForAction(Action a);
+#ifdef Q_OS_LINUX
+    static int qtDigitForEvdevCode(int code);
+#endif
     static QString mpvKeyForAction(Action a);
     // Maps a HID media-key event to the canonical mpv key name mpv-media-keys.lua
     // binds, or an empty string for non-media keys.
@@ -132,6 +166,15 @@ private:
 
     QTimer m_pollTimer;
     QTimer m_repeatDelayTimer;
+    // TELEMETRY-only debug key channel: appended lines in a plain file
+    // ("up", "back", ...) injected through deliverPress (see below). Drives
+    // local offscreen test runs; never active with TELEMETRY=OFF.
+    QTimer m_debugKeyTimer;
+    QString m_debugKeyFile;
+    qint64 m_debugKeyOffset = 0;
+    Action m_telemLastAction = Action::None; // key-decision log dedup
+    void startDebugKeyChannel();
+    void pollDebugKeyChannel();
     QTimer m_repeatTimer;
     QFileSystemWatcher m_watcher;
     QDateTime m_cfgLastModified;
@@ -156,6 +199,7 @@ private:
     // can't re-fire a press it's already holding).
     QSet<Action> m_heldActions;
     bool m_remapCapture = false;                     // see setRemapCapture()
+    bool m_interceptMediaKeys = true;                // see setInterceptMediaKeys()
 
 #ifdef Q_OS_LINUX
     int m_consumerFd = -1;

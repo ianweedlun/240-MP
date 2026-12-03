@@ -1,0 +1,494 @@
+
+===== FACT 1: deployed identity =====
+-- id --
+uid=1000(***) gid=1000(***) groups=1000(***),4(adm),5(tty),20(dialout),24(cdrom),27(sudo),29(audio),44(video),46(plugdev),60(games),100(users),102(netdev),986(gpio),988(i2c),989(spi),992(render),996(input),1001(lpadmin)
+-- HOME --
+/home/***
+-- /home/ghdeploy/.240mp-last-deployed-rev --
+00080e964f1565ac2625b0b25a7a199a3c66d406
+-- CI user $HOME copy --
+00080e964f1565ac2625b0b25a7a199a3c66d406
+-- /home/***/.240mp-last-deployed-rev (context, may be unreadable) --
+00080e964f1565ac2625b0b25a7a199a3c66d406
+-- md5sum /opt/240mp/bin/240mp --
+d6b32592eee60d92a6f986f06c2acc4c  /opt/240mp/bin/240mp
+-- binary size/date --
+-rwxr-xr-x 1 *** *** 2694616 Dec  3 06:13 /opt/240mp/bin/240mp
+-- RUNNING binary (ExecStart=/usr/local/bin/240mp) --
+-rwxr-xr-x 1 root root 4638 Oct 29 15:01 /usr/local/bin/240mp
+/usr/local/bin/240mp
+6bc176aac6d4ad899c3b4d61bf220385  /usr/local/bin/240mp
+-- proc exe of the live service process (authoritative: what is actually executing) --
+MainPID=23388
+ls: cannot read symbolic link '/proc/23388/exe': Permission denied
+lrwxrwxrwx 1 *** *** 0 Dec  3 06:13 /proc/23388/exe
+md5sum: /proc/23388/exe: Permission denied
+-- service state --
+active
+-- service User/Group --
+  User=***
+  Group=
+-- uptime --
+ 06:24:46 up 2 days, 13:12,  2 users,  load average: 0.60, 0.46, 0.27
+
+===== FACT 2: mixer backend (factory picks wpctl, else amixer, else noop) =====
+wpctl        -> MISSING
+amixer       -> /usr/bin/amixer
+pactl        -> MISSING
+aplay        -> /usr/bin/aplay
+pipewire     -> MISSING
+wireplumber  -> MISSING
+-- PATH as seen here --
+/usr/local/bin:/usr/bin:/bin:/usr/games
+-- service Environment (findExecutable uses the app's PATH) --
+  Environment=QT_QPA_PLATFORM=eglfs QT_QPA_EGLFS_ALWAYS_SET_MODE=1 QT_QPA_EGLFS_KMS_ATOMIC=1 QML2_IMPORT_PATH=/usr/lib/aarch64-linux-gnu/qt6/qml MP240_AUTOSTART=1
+-- unit file (PATH/User hints) --
+  # /etc/systemd/system/240mp.service
+  [Unit]
+  Description=240-MP Media Player
+  After=multi-user.target sound.target
+  
+  [Service]
+  Type=simple
+  User=***
+  SupplementaryGroups=tty video input
+  AmbientCapabilities=CAP_SYS_TTY_CONFIG
+  Environment=QT_QPA_PLATFORM=eglfs
+  Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
+  Environment=QT_QPA_EGLFS_KMS_ATOMIC=1
+  Environment=QML2_IMPORT_PATH=/usr/lib/aarch64-linux-gnu/qt6/qml
+  Environment=MP240_AUTOSTART=1
+  ExecStartPre=+-/usr/bin/systemctl stop 240mp-terminal.service
+  ExecStart=/usr/local/bin/240mp
+  ExecStop=+/usr/local/bin/240mp-mark
+  Restart=on-failure
+  RestartSec=5s
+  RestartPreventExitStatus=10 12
+  ExecStopPost=+/usr/local/bin/240mp-stop
+  StandardOutput=journal
+  StandardError=journal
+  
+  [Install]
+  WantedBy=multi-user.target
+  
+  # /etc/systemd/system/240mp.service.d/override.conf
+  [Service]
+  ExecStopPost=+/usr/local/bin/240mp-stop
+-- pipewire/wireplumber processes --
+(none running)
+-- wpctl status (head 25) --
+(wpctl absent)
+-- pactl info --
+(pactl absent)
+
+===== FACT 3: ALSA control names (code runs amixer WITHOUT -c, i.e. default card) =====
+-- /proc/asound/cards --
+ 0 [Headphones     ]: bcm2835_headpho - bcm2835 Headphones
+                      bcm2835 Headphones
+ 1 [Loopback       ]: Loopback - Loopback
+                      Loopback 1
+-- aplay -l --
+**** List of PLAYBACK Hardware Devices ****
+card 0: Headphones [bcm2835 Headphones], device 0: bcm2835 Headphones [bcm2835 Headphones]
+  Subdevices: 7/8
+  Subdevice #0: subdevice #0
+  Subdevice #1: subdevice #1
+  Subdevice #2: subdevice #2
+  Subdevice #3: subdevice #3
+  Subdevice #4: subdevice #4
+  Subdevice #5: subdevice #5
+  Subdevice #6: subdevice #6
+  Subdevice #7: subdevice #7
+card 1: Loopback [Loopback], device 0: Loopback PCM [Loopback PCM]
+  Subdevices: 8/8
+  Subdevice #0: subdevice #0
+  Subdevice #1: subdevice #1
+  Subdevice #2: subdevice #2
+  Subdevice #3: subdevice #3
+  Subdevice #4: subdevice #4
+  Subdevice #5: subdevice #5
+  Subdevice #6: subdevice #6
+  Subdevice #7: subdevice #7
+card 1: Loopback [Loopback], device 1: Loopback PCM [Loopback PCM]
+  Subdevices: 8/8
+  Subdevice #0: subdevice #0
+  Subdevice #1: subdevice #1
+  Subdevice #2: subdevice #2
+  Subdevice #3: subdevice #3
+  Subdevice #4: subdevice #4
+  Subdevice #5: subdevice #5
+  Subdevice #6: subdevice #6
+  Subdevice #7: subdevice #7
+-- amixer scontrols (DEFAULT card = what the code sees) --
+Simple mixer control 'PCM',0
+-- amixer -c 0 scontrols --
+Simple mixer control 'PCM',0
+/etc/asound.conf:
+cat: /etc/asound.conf: No such file or directory
+~/.asoundrc:
+cat: /home/***/.asoundrc: No such file or directory
+-- code-preferred control: [PCM] --
+-- amixer sget 'PCM' (no -c, as the code does) --
+Simple mixer control 'PCM',0
+  Capabilities: pvolume pvolume-joined pswitch pswitch-joined
+  Playback channels: Mono
+  Limits: Playback -10239 - 400
+  Mono: Playback -1728 [80%] [-17.28dB] [on]
+-- amixer -c 0 sget 'PCM' --
+Simple mixer control 'PCM',0
+  Capabilities: pvolume pvolume-joined pswitch pswitch-joined
+  Playback channels: Mono
+  Limits: Playback -10239 - 400
+  Mono: Playback -1728 [80%] [-17.28dB] [on]
+-- state of every candidate control (default card) --
+  ## PCM
+    Simple mixer control 'PCM',0
+      Capabilities: pvolume pvolume-joined pswitch pswitch-joined
+      Playback channels: Mono
+      Limits: Playback -10239 - 400
+      Mono: Playback -1728 [80%] [-17.28dB] [on]
+
+===== FACT 3b: control names from SAVED ALSA state (read-only; works without card access) =====
+-- base element names (suffixes stripped the way pickControl() strips them) --
+    PCM
+-- code-preferred control from SAVED STATE: [PCM] --
+SAVED_PICK=PCM
+
+===== FACT 4/5 moved out: attenuation + access routes run in the next step =====
+
+===== APP-USER CONTEXT =====
+240mp.service User='***'
+uid=1000(***) gid=1000(***) groups=1000(***),4(adm),5(tty),20(dialout),24(cdrom),27(sudo),29(audio),44(video),46(plugdev),60(games),100(users),996(input),992(render),102(netdev),989(spi),988(i2c),986(gpio),1001(lpadmin)
+-- groups of this ssh user --
+*** adm tty dialout cdrom sudo audio video plugdev games users netdev gpio i2c spi render input lpadmin
+-- supplementary groups systemd actually grants the service --
+tty video input
+-- /dev/snd --
+total 0
+drwxr-xr-x 2 root root       80 Dec  2 21:00 by-path
+crw-rw---- 1 root audio 116,  3 Nov 30 17:11 controlC0
+crw-rw---- 1 root audio 116,  8 Dec  2 21:00 controlC1
+crw-rw---- 1 root audio 116,  2 Nov 30 17:11 pcmC0D0p
+crw-rw---- 1 root audio 116,  5 Dec  2 21:00 pcmC1D0c
+crw-rw---- 1 root audio 116,  4 Dec  2 21:00 pcmC1D0p
+crw-rw---- 1 root audio 116,  7 Dec  2 21:00 pcmC1D1c
+crw-rw---- 1 root audio 116,  6 Dec  2 21:00 pcmC1D1p
+crw-rw---- 1 root audio 116,  1 Nov 30 17:11 seq
+crw-rw---- 1 root audio 116, 33 Nov 30 17:11 timer
+-- perms/ACLs on the mixer node (who else could reach it) --
+drwxr-xr-x root:root /dev/snd/by-path
+crw-rw---- root:audio /dev/snd/controlC0
+crw-rw---- root:audio /dev/snd/controlC1
+crw-rw---- root:audio /dev/snd/pcmC0D0p
+crw-rw---- root:audio /dev/snd/pcmC1D0c
+crw-rw---- root:audio /dev/snd/pcmC1D0p
+crw-rw---- root:audio /dev/snd/pcmC1D1c
+crw-rw---- root:audio /dev/snd/pcmC1D1p
+crw-rw---- root:audio /dev/snd/seq
+crw-rw---- root:audio /dev/snd/timer
+bash: line 119: getfacl: command not found
+total 0
+lrwxrwxrwx 1 root root 12 Nov 30 17:11 platform-fe00b840.mailbox -> ../controlC0
+lrwxrwxrwx 1 root root 12 Dec  2 21:00 platform-snd_aloop.0 -> ../controlC1
+
+===== FACT 5 moved out: access routes run in the attenuation step =====
+
+===== FACT 6: live service process credentials (/proc/MainPID/status, read-only) =====
+LPID=23388
+-- systemctl show -p ExecMainPID -p ExecMainStatus --
+  ExecMainPID=23388
+  ExecMainStatus=0
+-- group db, for the record --
+  getent group audio: audio:x:29:***,ghdeploy
+  getent group 29   : audio:x:29:***,ghdeploy
+  primary group of the service user: ***
+-- mixer node perms (what a holder of gid 29 would get) --
+  crw-rw---- root:audio /dev/snd/controlC0
+-- /proc/23388/status (Uid/Gid/Groups), verbatim --
+  grep rc=0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+Groups:	4 5 20 24 27 29 44 46 60 100 102 986 988 989 992 996 1000 1001 
+PROC_GROUPS_STATUS=readable
+PROC_GROUPS_LINE=4 5 20 24 27 29 44 46 60 100 102 986 988 989 992 996 1000 1001
+-- live process supplementary groups, gid -> name --
+  gid 4 -> adm
+  gid 5 -> tty
+  gid 20 -> dialout
+  gid 24 -> cdrom
+  gid 27 -> sudo
+  gid 29 -> audio
+  gid 44 -> video
+  gid 46 -> plugdev
+  gid 60 -> games
+  gid 100 -> users
+  gid 102 -> netdev
+  gid 986 -> gpio
+  gid 988 -> i2c
+  gid 989 -> spi
+  gid 992 -> render
+  gid 996 -> input
+  gid 1000 -> ***
+  gid 1001 -> lpadmin
+PROC_HAS_AUDIO_GID=yes
+-- is the ALSA backend actually LIVE in the running process? --
+  grep -c libasound /proc/23388/maps -> grep: /proc/23388/maps: Permission denied
+LIBASOUND_MAP_COUNT=unreadable
+  (note: /proc/PID/maps needs PTRACE_MODE_READ — root or the owning uid; unreadable here is expected, not a Pi fault)
+-- which process actually drives ALSA? linkage evidence --
+  ALSAVolumeMixer::setLevel() runs QProcess("amixer") — src/audio/ALSAVolumeMixer.cpp — so the process that opens /dev/snd/controlC0 is the amixer CHILD, which inherits this process's uid/gids.
+  ldd /opt/240mp/bin/240mp | grep asound:
+    	libasound.so.2 => /lib/aarch64-linux-gnu/libasound.so.2 (0x0000007f991d0000)
+  ldd /usr/bin/amixer | grep asound:
+    	libasound.so.2 => /lib/aarch64-linux-gnu/libasound.so.2 (0x0000007faffd0000)
+  readelf -d (if available) on the amixer that the app spawns:
+     0x0000000000000001 (NEEDED)             Shared library: [libasound.so.2]
+-- path traversal to the node (dirs must be o+x) --
+    f: /dev/snd/controlC0
+    drwxr-xr-x root root  /
+    drwxr-xr-x root root  dev
+    drwxr-xr-x root root  snd
+    crw-rw---- root audio controlC0
+  ACL check: '+' in the mode string above would mean an ACL is present; getfacl is not installed on this image.
+-- ALSA nodes held open by the live process --
+  UNREADABLE: cannot list /proc/23388/fd as *** (ls rc=1) — held-node state is NOT observable from CI.
+  ls: cannot read symbolic link '/proc/23388/fd/0': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/1': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/2': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/3': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/4': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/5': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/6': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/7': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/8': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/9': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/10': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/11': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/12': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/13': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/14': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/15': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/16': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/17': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/18': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/19': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/20': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/21': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/22': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/23': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/24': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/25': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/26': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/27': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/29': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/30': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/31': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/32': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/33': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/37': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/39': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/40': Permission denied
+ls: cannot read symbolic link '/proc/23388/fd/44': Permission denied
+total 0
+lr-x------ 1 *** *** 64 Dec  3 06:13 0
+lrwx------ 1 *** *** 64 Dec  3 06:13 1
+lrwx------ 1 *** *** 64 Dec  3 06:23 10
+lrwx------ 1 *** *** 64 Dec  3 06:23 11
+lrwx------ 1 *** *** 64 Dec  3 06:23 12
+lrwx------ 1 *** *** 64 Dec  3 06:23 13
+lrwx------ 1 *** *** 64 Dec  3 06:23 14
+lrwx------ 1 *** *** 64 Dec  3 06:23 15
+lrwx------ 1 *** *** 64 Dec  3 06:23 16
+lrwx------ 1 *** *** 64 Dec  3 06:13 17
+lrwx------ 1 *** *** 64 Dec  3 06:13 18
+lrwx------ 1 *** *** 64 Dec  3 06:13 19
+lrwx------ 1 *** *** 64 Dec  3 06:13 2
+lrwx------ 1 *** *** 64 Dec  3 06:13 20
+lr-x------ 1 *** *** 64 Dec  3 06:13 21
+lrwx------ 1 *** *** 64 Dec  3 06:13 22
+lrwx------ 1 *** *** 64 Dec  3 06:23 23
+lrwx------ 1 *** *** 64 Dec  3 06:23 24
+lrwx------ 1 *** *** 64 Dec  3 06:13 25
+lrwx------ 1 *** *** 64 Dec  3 06:13 26
+lrwx------ 1 *** *** 64 Dec  3 06:13 27
+lrwx------ 1 *** *** 64 Dec  3 06:13 29
+lrwx------ 1 *** *** 64 Dec  3 06:13 3
+lrwx------ 1 *** *** 64 Dec  3 06:13 30
+lrwx------ 1 *** *** 64 Dec  3 06:13 31
+lr-x------ 1 *** *** 64 Dec  3 06:23 32
+lrwx------ 1 *** *** 64 Dec  3 06:22 33
+lrwx------ 1 *** *** 64 Dec  3 06:23 37
+l-wx------ 1 *** *** 64 Dec  3 06:24 39
+lrwx------ 1 *** *** 64 Dec  3 06:13 4
+lr-x------ 1 *** *** 64 Dec  3 06:24 40
+lrwx------ 1 *** *** 64 Dec  3 06:24 44
+lrwx------ 1 *** *** 64 Dec  3 06:23 5
+lrwx------ 1 *** *** 64 Dec  3 06:23 6
+lrwx------ 1 *** *** 64 Dec  3 06:23 7
+lrwx------ 1 *** *** 64 Dec  3 06:23 8
+lrwx------ 1 *** *** 64 Dec  3 06:13 9
+PROC_HOLDS_SND_NODE=unreadable
+-- fallback identity surfaces --
+  /proc/23388/status readable: yes
+  /proc/23388/attr/current: cat: /proc/23388/attr/current: Invalid argument
+
+  /proc/23388/cgroup (head 3):
+    0::/system.slice/240mp.service
+
+===== FACT 7: CANARY inputs (read-only, key=value — one run in, one line out) =====
+C_MARK_MAIN=00080e964f1565ac2625b0b25a7a199a3c66d406
+C_MARK_HOME=00080e964f1565ac2625b0b25a7a199a3c66d406
+C_MARK_IAN=00080e964f1565ac2625b0b25a7a199a3c66d406
+C_BINARY_MD5=d6b32592eee60d92a6f986f06c2acc4c
+C_BINARY_STAT=2694616 bytes 2026-12-03 06:13:20.000000000 -0500
+C_RC_REV=<none>
+C_RC_PR=<none>
+C_RC_MD5=<none>
+C_RC_RESTORE=<none>
+C_EXE_MD5=6bc176aac6d4ad899c3b4d61bf220385
+C_SERVICE=active
+C_MAINPID=23388
+C_MIXER=alsa
+C_WPCTL_OK=n/a
+C_PICK_LIVE=PCM
+C_SAVED_NAMES=PCM
+C_PICK_STATE=PCM
+C_CONTROL=PCM
+C_CONTROL_SOURCE=live-amixer-scontrols
+C_CI_AUDIO_DD_RC=1
+C_CI_AUDIO_DD_OUT=dd: error reading '/dev/snd/controlC0': File descriptor in bad state 0+0 records in 0+0 records out 0 bytes copied, 8.8792e-05 s, 0.0 kB/s
+C_CI_AUDIO=yes
+C_CI_AUDIO_EVIDENCE=amixer scontrols listed control names => this uid opened /dev/snd/controlC0
+C_AUDIO_GROUP=audio:x:29:***,ghdeploy
+C_CI_USER=***
+C_CI_GROUPS=***,adm,tty,dialout,cdrom,sudo,audio,video,plugdev,games,users,netdev,gpio,i2c,spi,render,input,lpadmin
+C_CANARY_MODE=1
+
+===== END OF REMOTE PROBE =====
+-- code-preferred control: [PCM] --
+
+===== FACT 4: attenuation test on [PCM] (set 40%, restore original value, then read it back) =====
+GUARD: FACT 4 SKIPPED on the scheduled canary path (CANARY_MODE=1, event_name=schedule|force_schedule).
+GUARD: this block runs 'amixer sset' — a WRITE to a live mixer value — and a cron run must never
+GUARD: move the volume under a viewer. FACT 4 stays workflow_dispatch-only.
+FACT4_STATUS=skipped-scheduled-guard
+
+===== FACT 5: mixer access routes for the probe user =====
+-- /dev/snd/controlC0 open test (root cause of 'cannot find card') --
+dd: error reading '/dev/snd/controlC0': File descriptor in bad state
+0+0 records in
+0+0 records out
+0 bytes copied, 9.2032e-05 s, 0.0 kB/s
+-- audio group membership in the group db --
+audio:x:29:***,ghdeploy
+(no pulse group)
+(no pulse-access group)
+-- sudo -n -l (what this user may run as root) --
+Matching Defaults entries for *** on execubot:
+    env_reset, mail_badpass, secure_path=/usr/local/sbin\:/usr/local/bin\:/usr/sbin\:/usr/bin\:/sbin\:/bin, use_pty, env_keep+=NO_AT_BRIDGE, env_keep+=DPKG_DEB_THREADS_MAX, timestamp_type=global, env_keep+="http_proxy HTTP_PROXY", env_keep+="https_proxy HTTPS_PROXY", env_keep+="ftp_proxy FTP_PROXY", env_keep+=RSYNC_PROXY, env_keep+="no_proxy NO_PROXY"
+
+User *** may run the following commands on execubot:
+    (ALL : ALL) ALL
+    (ALL) NOPASSWD: ALL
+-- saved ALSA state (control NAMES live here even without card access) --
+total 4
+-rw-r--r-- 1 root root 372 Nov 30 17:11 asound.state
+=== /var/lib/alsa/asound.state (FULL DUMP) ===
+state.Headphones {
+	control.1 {
+		iface MIXER
+		name 'PCM Playback Volume'
+		value -2260
+		comment {
+			access 'read write'
+			type INTEGER
+			count 1
+			range '-10239 - 400'
+			dbmin -9999999
+			dbmax 400
+			dbvalue.0 -2260
+		}
+	}
+	control.2 {
+		iface MIXER
+		name 'PCM Playback Switch'
+		value true
+		comment {
+			access 'read write'
+			type BOOLEAN
+			count 1
+		}
+	}
+}
+=== end /var/lib/alsa/asound.state ===
+/etc/alsa/asound.state: NOT READABLE by ***
+/var/lib/alsa/state: NOT READABLE by ***
+-- control NAMES extracted from saved state --
+  from /var/lib/alsa/asound.state:
+    PCM Playback Switch
+    PCM Playback Volume
+-- sysfs card identity --
+Headphones
+Headphones
+-- world-readable hardware volume readout (OSS emulation) --
+total 0
+-r--r--r--  1 root root 0 Dec  3 03:24 id
+dr-xr-xr-x 10 root root 0 Dec  3 03:24 pcm0p
+cat: /proc/asound/card0/oss_mixer: No such file or directory
+-- OSS mixer device nodes --
+ls: cannot access '/dev/mixer': No such file or directory
+ls: cannot access '/dev/dsp': No such file or directory
+-- key-channel writability (would allow driving the shipped code path) --
+  /tmp/240mp_key.in: absent
+-- amixer with explicit devices (clearer error than -c 0) --
+Simple mixer control 'PCM',0
+Simple mixer control 'PCM',0
+Simple mixer control 'PCM',0
+-- app state surfaces this user can read --
+ls: cannot access '/tmp/240mp_key.in': No such file or directory
+-rw-r--r-- 1 *** *** 84898 Dec  3 06:23 /tmp/240mp_state.log
+1796296938 select WEATHER idx=3
+1796296938 key down delivered
+1796296938 select YouTube idx=4
+1796296939 key select delivered
+1796296939 navigate to=modules/youtube/views/Root.qml stack=1 listState={"currentIndex":4}
+1796296939 yt-resolve vid=HrPRtYvCvZI source=cache ms=0
+1796296939 select Subscriptions idx=0
+1796296939 view youtube-
+1796296939 load file:///opt/240mp/share/240mp/modules/youtube/views/Root.qml stack=1
+1796296950 key down delivered
+1796296950 select Channels idx=1
+1796296950 key down delivered
+1796296950 select Playlists idx=2
+1796296951 key down delivered
+1796296951 select Watch Later idx=3
+1796296952 key select delivered
+1796296953 yt-rows view=watchlater path=account rows=15 shorts=off
+1796296953 select Out of the Park - Episode 1 - "Top of the First" idx=0
+1796296953 yt-resolve vid=zL_3LMk2Rmc source=cache ms=0
+1796296953 yt-resolve vid=Fi2d7mN-EzU source=negative-cache ms=0
+1796296960 key select delivered
+1796296960 yt-play vid=zL_3LMk2Rmc path=warm res=480p
+1796296960 yt-resolve vid=zL_3LMk2Rmc source=cache ms=0
+1796296986 key select delivered
+1796296986 yt-sponsor vid=zL_3LMk2Rmc hit
+-- app-persisted volume state (only written when mixer->setLevel() returned true) --
+  ## /home/***/.local/share/240mp/volume.json
+cat: /home/***/.local/share/240mp/volume.json: No such file or directory
+
+  ## /home/***/.config/240mp/volume.json
+cat: /home/***/.config/240mp/volume.json: No such file or directory
+
+  ## /tmp/240mp_volume.json
+cat: /tmp/240mp_volume.json: No such file or directory
+
+-- journald read access for the app unit --
+Dec 03 06:24:47 execubot 240mp[23388]: [mpv] AV: 00:05:13 / 00:08:53 (59%) A-V:  0.000 Cache: 122s/9MB
+Dec 03 06:24:48 execubot 240mp[23388]: [mpv] AV: 00:05:13 / 00:08:53 (59%) A-V:  0.000 Cache: 123s/9MB
+Dec 03 06:24:48 execubot 240mp[23388]: [mpv] AV: 00:05:14 / 00:08:53 (59%) A-V:  0.000 Cache: 123s/9MB
+Dec 03 06:24:48 execubot 240mp[23388]: [mpv] AV: 00:05:14 / 00:08:53 (59%) A-V:  0.000 Cache: 124s/9MB
+Dec 03 06:24:48 execubot 240mp[23388]: [mpv] AV: 00:05:14 / 00:08:53 (59%) A-V:  0.000 Cache: 123s/9MB
+-- if sudo happens to allow the mixer, take the measurement here --
+GUARD: sudo attenuation measurement SKIPPED on the scheduled canary path — same write rule as FACT 4.
+
+===== END OF ATTENUATION PROBE =====

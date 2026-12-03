@@ -1,7 +1,9 @@
 #include "MpvController.h"
 #include "../AppCore.h"
-#include "../util/YtDlpLocator.h"
 #include "../util/MpvLocator.h"
+#include "../util/MpvBasicOptions.h"
+#include "../util/MpvInstancePaths.h"
+#include "../util/AutoFit.h"
 #include "../util/DisplayHandoff.h"
 #include "../util/FontconfigOverride.h"
 #include <QCoreApplication>
@@ -9,6 +11,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QPointer>
 #include <QProcessEnvironment>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -16,6 +19,25 @@
 #include <QDateTime>
 #include <QRegularExpression>
 #include <QDebug>
+#include <atomic>
+
+// Per-process construction sequence for the instance token (T2, issue #111):
+// the pid separates app processes; the sequence separates multiple controllers
+// inside one process (test rigs construct several). Starts at 1.
+static std::atomic_int g_mpvInstanceSeq{0};
+
+// Held-key repeat cadence (#124) — mirrors InputManager's kRepeatDelayMs /
+// kRepeatIntervalMs so the synthesized gamepad/remap path and the raw remote
+// path produce the identical tick stream the SeekHoldPolicy coalescing was
+// tuned for (one accumulated seek per 4 ticks @ 100 ms = 400 ms).
+static constexpr int kHoldRepeatDelayMs    = 400;
+static constexpr int kHoldRepeatIntervalMs = 100;
+static constexpr int kHoldEndGraceMs       = 250;   // #133: max gap between a release and the next press
+
+// MPV-IPC-READLINE-UNBOUNDED: mpv event lines are small. 64 KiB is ample
+// headroom while bounding QIODevice's read buffer against an unterminated peer
+// line, which otherwise grows 1:1 with the bytes written.
+static constexpr qint64 kMaxIpcLineBytes = 64 * 1024;
 
 MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
                              AppCore *appCore, DisplayHandoff *handoff,
@@ -25,11 +47,34 @@ MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
     , m_handoff(handoff)
     , m_appRoot(appRoot)
     , m_dataRoot(dataRoot)
-    , m_socketPath(QDir::tempPath() + "/240mp-mpv.sock")
-    , m_inputConfPath(QDir::tempPath() + "/240mp-input.conf")
-    , m_logFilePath(QDir::tempPath() + "/240mp-mpv.log")
-    , m_subInfoPath(QDir::tempPath() + "/240mp-mpv-subinfo.json")
 {
+    // Per-instance temp paths — never the old fixed names: two concurrent
+    // instances (or lab harnesses) used to collide on the shared socket, and
+    // mpv unlinks+rebinds an existing path, stealing the other instance's IPC.
+    const mpvipc::InstancePaths paths = mpvipc::makeInstancePaths(
+        QDir::tempPath(), QCoreApplication::applicationPid(),
+        g_mpvInstanceSeq.fetch_add(1) + 1);
+    m_socketPath    = paths.socket;
+    m_inputConfPath = paths.inputConf;
+    m_logFilePath   = paths.log;
+    m_subInfoPath   = paths.subInfo;
+
+    // Discovery contract: one unconditional line per instance. Harnesses and
+    // tooling parse this instead of guessing a shared path.
+    qInfo("[MpvController] instance paths: socket=%s log=%s ipc=%s",
+          qPrintable(paths.ipcUsable ? m_socketPath : QStringLiteral("disabled")),
+          qPrintable(m_logFilePath),
+          paths.ipcUsable ? "enabled" : "disabled");
+    if (!paths.ipcUsable) {
+        // Fail safe, never relocate: a shorter-directory fallback would break
+        // discovery and silently change the padded-TMPDIR regression arm.
+        // Playback continues without IPC; quit goes through forceStop.
+        qWarning("[MpvController] IPC socket path exceeds sun_path limit "
+                 "(%d > %d bytes): %s — running without IPC",
+                 paths.rejectedLen, mpvipc::sunPathLimit(),
+                 qPrintable(paths.rejectedSocket));
+    }
+
     m_videoProfile = detectVideoProfile();
     qInfo("[MpvController] video profile: %s",
           m_videoProfile == VideoProfile::Pi4       ? "Pi 4 — drm + drm-copy,v4l2m2m-copy"
@@ -42,14 +87,29 @@ MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
         f.write("ESC quit\n");
         f.write("BS quit\n");
         f.write("ENTER cycle pause\n");
+        // Horizontal seek steps for the native/physical-keyboard path. The
+        // app's own key paths (QML and direct IPC) shape seeks through
+        // SeekHoldPolicy with the same steps; held directions never reach mpv
+        // as repeated keypresses. UP/DOWN stay UNBOUND here: the lua forced
+        // bindings (mpv_osc/open_menu_up|down) own them on every path — #128
+        // restored the OSC menu after an unrequested ±60 s repurposing.
+        f.write("RIGHT seek 10 relative+exact\n");
+        f.write("LEFT seek -10 relative+exact\n");
         f.close();
     }
 
     m_hasMpvOscScript     = QFile::exists(m_appRoot + "/scripts/mpv-osc.lua");
     m_hasAmbientOscScript = QFile::exists(m_appRoot + "/scripts/mpv-osc-ambient.lua");
     m_hasMediaKeysScript  = QFile::exists(m_appRoot + "/scripts/mpv-media-keys.lua");
+    m_hasChannelOsdScript = QFile::exists(m_appRoot + "/scripts/mpv-osd-channel.lua");
+    qDebug("[MpvController] channel banner script: %s",
+           m_hasChannelOsdScript ? "found" : "NOT FOUND");
 
     m_ipc = new QLocalSocket(this);
+    // Bound the read side: without this, a peer that never sends a newline
+    // grows the socket buffer without limit and starves the GUI thread on the
+    // eventual parse. Oversize input is rejected in onIpcReadyRead().
+    m_ipc->setReadBufferSize(kMaxIpcLineBytes);
     connect(m_ipc, &QLocalSocket::connected, this, [this] {
         m_connectTimer->stop();
         m_lastIpcEventMs = QDateTime::currentMSecsSinceEpoch();
@@ -58,9 +118,78 @@ MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
         sendCommand({"observe_property", 2, "duration"});
         sendCommand({"observe_property", 3, "playlist-pos"});
         sendCommand({"observe_property", 4, "pause"});
+        sendCommand({"observe_property", 5, "volume"});
+        // mpv is pinned at 100 on purpose (#34): the system mixer is the single
+        // loudness authority, so writing mpv's own volume as well would attenuate
+        // twice (50% app x 50% mpv = 25% out). The bar is drawn from the app's
+        // number via showVolumeOsd(), never from this property.
+        sendCommand({"set_property", "volume", 100});
+
+        // Auto Fit watch wires: one-shot reads for the output DISPLAY size
+        // (get_property + top-level integer request_id; request_id is an echo
+        // field, and display-width/display-height are the only properties that
+        // report the target area — width/height are the source decode size),
+        // plus the per-file content-aspect read, which lives in onIpcReadyRead's
+        // playback-restart handler (see there for why). Replies carry
+        // error:"success" on OK (mpv 0.38+).
+        if (autoFitEnabled()) {
+            // Fit target. The DRM path (vo=drm, the Pi) has NO windowing backend:
+            // mpv's display-width/display-height IPC read answers 'property
+            // unavailable' there, so seed from the app's startup display
+            // enumeration (QScreen = the KMS plane vo=drm draws to); the mpv
+            // read is kept only as the desktop-VO fallback.
+            const QSize geo = m_appCore ? m_appCore->displayGeometry() : QSize();
+            if (geo.width() > 0 && geo.height() > 0) {
+                m_windowW = geo.width(); m_windowH = geo.height();
+                m_windowAspect = m_windowW / m_windowH;
+                qInfo("[MpvController] auto-fit: display size from app (%dx%d px, aspect %.3f)",
+                      geo.width(), geo.height(), m_windowAspect);
+            } else {
+                sendCommand({"get_property", "display-width"}, 9001);
+                sendCommand({"get_property", "display-height"}, 9002);
+            }
+        }
+
+        const QString num  = m_pendingOsd.value("number").toString();
+        const QString name = m_pendingOsd.value("name").toString();
+        if ((!num.isEmpty() || !name.isEmpty()) && m_hasChannelOsdScript) {
+            qDebug("[MpvController] channel banner sent: %s %s",
+                   qPrintable(num), qPrintable(name));
+            sendCommand({"script-message", "240mp-osd-channel", num, name,
+                         QString::number(m_pendingOsd.value("seconds", 1.5).toDouble(), 'f', 2),
+                         QString::number(m_pendingOsd.value("offsetX", 0.0).toDouble(), 'f', 4),
+                         QString::number(m_pendingOsd.value("offsetY", 0.0).toDouble(), 'f', 4),
+                         m_pendingOsd.value("font").toString(),
+                         m_pendingOsd.value("color").toString()});
+            m_pendingOsd.clear();
+        }
     });
     connect(m_ipc, &QLocalSocket::readyRead, this, &MpvController::onIpcReadyRead);
 
+    m_seekFlushTimer = new QTimer(this);
+    m_seekFlushTimer->setSingleShot(true);
+    m_seekFlushTimer->setInterval(SeekHoldPolicy::kCoalesceFlushMs);
+    connect(m_seekFlushTimer, &QTimer::timeout, this, &MpvController::onSeekFlush);
+    // Held-key repeat synthesis (#124): one single-shot timer per shaped
+    // direction, restarted at the tick interval after every fire. Created
+    // stopped; sendKey arms them on the first keydown of a hold.
+    m_rightHoldTimer = new QTimer(this);
+    m_rightHoldTimer->setSingleShot(true);
+    connect(m_rightHoldTimer, &QTimer::timeout, this, &MpvController::onHoldRepeatTick);
+    m_leftHoldTimer = new QTimer(this);
+    m_leftHoldTimer->setSingleShot(true);
+    connect(m_leftHoldTimer, &QTimer::timeout, this, &MpvController::onHoldRepeatTick);
+    // #133: the owner's remote autorepeats as discrete press/release PAIRS,
+    // not one sustained keydown. A release between every repeat was ending the
+    // hold (sendKeyUp cleared m_*Held + stopped the timer), so each pair
+    // rebuilt it and the ramp reset to 1x -> the 1x<->2x flap, never 4x. A
+    // release now only arms a short grace window; a keydown arriving within it
+    // continues the hold instead of restarting it, and the grace fires the real
+    // release only after the pair stream has genuinely stopped.
+    m_holdEndGraceTimer = new QTimer(this);
+    m_holdEndGraceTimer->setSingleShot(true);
+    m_holdEndGraceTimer->setInterval(kHoldEndGraceMs);
+    connect(m_holdEndGraceTimer, &QTimer::timeout, this, &MpvController::onHoldEndGrace);
     m_connectTimer = new QTimer(this);
     m_connectTimer->setInterval(100);
     connect(m_connectTimer, &QTimer::timeout, this, &MpvController::tryConnectIpc);
@@ -79,6 +208,7 @@ MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
         if (silenceMs > 30000) {
             qWarning("[MpvController] WATCHDOG: no IPC time-pos event for %lld s — possible freeze",
                      silenceMs / 1000);
+            emit playbackStalled(int(silenceMs / 1000));
         }
     });
 }
@@ -86,7 +216,10 @@ MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
 MpvController::~MpvController() {
     if (m_process && m_process->state() != QProcess::NotRunning) {
         m_process->terminate();
-        m_process->waitForFinished(2000);
+        if (!m_process->waitForFinished(2000)) {
+            m_process->kill();
+            m_process->waitForFinished(500);
+        }
     }
     // Quitting mid-playback on a headless Pi used to leave the VT switched away
     // and DRM master dropped — a black screen or a stray text console. Restore
@@ -95,6 +228,23 @@ MpvController::~MpvController() {
     // A no-op if mpv wasn't holding the screen (any platform, any mode).
     if (m_handoff)
         m_handoff->releaseNow(QLatin1String(kHandoffOwner));
+}
+
+void MpvController::setOscRanges(const QString &ranges)
+{
+    m_oscRanges = ranges;
+}
+
+QStringList MpvController::extraArgsForLocalHls(const QString &url)
+{
+    // A local HLS master written by the YouTube resolver references https
+    // variants. ffmpeg's whitelist for a file:// top-level URL is only
+    // file,crypto,data, so every variant is rejected and mpv reports
+    // "No video or audio streams selected" -> Player.qml shows launch-failed.
+    // mpv's key/value parser needs the list bracketed (mpv issue #9912).
+    if (!url.startsWith(QLatin1Char('/')) || !url.endsWith(QLatin1String(".m3u8")))
+        return {};
+    return { QStringLiteral("--demuxer-lavf-o=protocol_whitelist=[file,crypto,data,http,https,tcp,tls]") };
 }
 
 void MpvController::loadAndPlay(const QString &url, float startSeconds,
@@ -107,18 +257,34 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
                                  const QStringList &subTitles, float imageDurationSec,
                                  bool imageContent, const QStringList &extraArgs, const QString &jellyfinToken,
                                  const QStringList &extraUrls) {
+    // Consume the SponsorBlock hint here (not deeper in the body) so an early
+    // return can never leak it into the next, non-YouTube launch.
+    const QString sbRanges = m_oscRanges;
+    m_oscRanges.clear();
+    // A new launch starts with no hold state carried over.
+    resetSeekHold();
+    // RES-01: a quit intent belongs to exactly one playback session. Clear it
+    // here so a stale flag can't clear a saved marker on the NEXT video.
+    if (m_userStopIntent) {
+        m_userStopIntent = false;
+        emit userStopIntentChanged();
+    }
     if (m_process) {
         m_process->disconnect();
         if (m_process->state() != QProcess::NotRunning) {
             m_process->terminate();
-            m_process->waitForFinished(1000);
+            if (!m_process->waitForFinished(1000)) {
+                m_process->kill();
+                m_process->waitForFinished(500);
+            }
         }
         m_process->deleteLater();
         m_process = nullptr;
     }
     m_watchdogTimer->stop();
     m_ipc->abort();
-    QFile::remove(m_socketPath);
+    if (!m_socketPath.isEmpty())
+        QFile::remove(m_socketPath);
     m_position    = 0;
     m_duration    = 0;
     m_playlistPos = -1;
@@ -162,14 +328,33 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
 
     QStringList args;
     args << url;
+    // Local HLS masters (YouTube live/post_live) carry remote variants. Without
+    // this the ffmpeg demuxer rejects every variant and the player reports
+    // launch-failed — the exact CRT failure this gate reproduces.
+    args << extraArgsForLocalHls(url);
     // Additional playlist entries, straight after the primary url — mpv builds its
     // playlist from every non-option argument. These must be absolute paths or URLs
     // (so they can't be mistaken for flags); pass mpv options via extraArgs instead.
     args << extraUrls;
-    args << QString("--input-ipc-server=%1").arg(m_socketPath)
-         << QString("--log-file=%1").arg(m_logFilePath)
+    // IPC is omitted entirely when the per-instance socket path exceeded
+    // sun_path (T2): mpv plays on without a socket, quit goes through forceStop.
+    if (!m_socketPath.isEmpty())
+        args << QString("--input-ipc-server=%1").arg(m_socketPath);
+    args << QString("--log-file=%1").arg(m_logFilePath)
          << (hasOscScript ? "--osc=no" : "--osc=yes")
-         << "--osd-level=0";
+         << "--osd-level=0"
+         // mpv 0.40 renamed --stats to --load-stats-overlay and flipped its
+         // default from no to yes: without this the playback-stats overlay
+         // (frame timings, A-V drift, cache state) paints on the CRT and
+         // spams the relayed log with a line per second. Release truth = off;
+         // a lab harness that wants the stats signal passes the flag itself.
+         << "--load-stats-overlay=no";
+
+    // 240mp-level basic mpv knobs (see MpvBasicOptions.h): appended as CLI
+    // options, so they win over the user's ~/.config/mpv/mpv.conf by mpv's own
+    // The four basic knobs now live in the user's mpv.conf itself: the Settings
+    // menu reads and writes that file directly (mpvopts), so there is nothing
+    // to append here — the file is read fresh by mpv at each spawn.
 
     if (hasOscScript)
         args << QString("--script=%1").arg(oscScript);
@@ -178,6 +363,15 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
     // media keys work anytime mpv is playing, not just inside a given module.
     if (m_hasMediaKeysScript)
         args << QString("--script=%1").arg(m_appRoot + "/scripts/mpv-media-keys.lua");
+
+    if (m_hasChannelOsdScript)
+        args << QString("--script=%1").arg(m_appRoot + "/scripts/mpv-osd-channel.lua");
+
+    {
+        const QString fontsDir = m_appRoot + "/assets/fonts";
+        if (QFileInfo::exists(fontsDir))
+            args << QString("--sub-fonts-dir=%1").arg(fontsDir);
+    }
 
     // Screen saver Lua script — only loaded when the user has opted in via the
     // screensaver_timeout setting (a positive number of seconds; "OFF" parses
@@ -232,9 +426,11 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
     if (!subLangs.isEmpty())
         args << QString("--slang=%1").arg(subLangs.join(QStringLiteral(",")));
 
-    // yt-dlp hook intercepts HTTP media URLs and can break Plex/Jellyfin
-    // playback with spurious 401/400 errors — disabled unless the caller
-    // explicitly opts in via extraArgs (e.g. YouTube passes --ytdl=yes).
+    // mpv's ytdl_hook (when a caller explicitly opts in via --ytdl in
+    // extraArgs) uses whatever yt-dlp is on the global PATH; the app no longer
+    // manages or locates a yt-dlp copy of its own (NEG-01 removed every
+    // yt-dlp dependency). The hook stays default-off below so Plex/Jellyfin
+    // HTTP playback is never intercepted.
     bool ytdlEnabled = false;
     for (const QString &a : extraArgs) {
         if (a == QLatin1String("--ytdl") || a.startsWith(QLatin1String("--ytdl=")))
@@ -246,7 +442,7 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
         scriptOpts << QString("transcode-offset=%1").arg(double(transcodeOffsetSec), 0, 'f', 3);
     if (screensaverTimeout > 0)
         scriptOpts << QString("screensaver_timeout=%1").arg(screensaverTimeout);
-    // Tell the OSC scripts to hide their CROP button on decode paths where
+    // Tell the OSC scripts to hide their FILL button on decode paths where
     // --panscan would blank the video (Pi 3 overlay path, 1080p Playback ON).
     if (cropUnavailable())
         scriptOpts << QStringLiteral("hide-crop=1");
@@ -271,17 +467,10 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
             scriptOpts << QString("subinfo-file=%1").arg(m_subInfoPath);
         }
     }
-    // Point mpv's ytdl_hook at the same user-updatable yt-dlp the app resolves,
-    // so both agree on one copy even when it isn't on the global PATH (the
-    // SteamOS story). Merged into the single --script-opts below — a second
-    // --script-opts flag would replace, not append, clobbering the entries above.
-    // The comma guard mirrors the subinfo-file constraint (a path with a comma
-    // would break the join); realistically never hit.
-    if (ytdlEnabled) {
-        const QString ytdlPath = ytdlp::locate(m_dataRoot);
-        if (!ytdlPath.isEmpty() && !ytdlPath.contains(QLatin1Char(',')))
-            scriptOpts << QString("ytdl_hook-ytdl_path=%1").arg(ytdlPath);
-    }
+    // SponsorBlock segment hints for the OSC (set by the YouTube Player right
+    // before this launch; consumed once so other modules never inherit them).
+    if (!sbRanges.isEmpty() && !sbRanges.contains(QLatin1Char(',')))
+        scriptOpts << QStringLiteral("sb-ranges=%1").arg(sbRanges);
     if (!scriptOpts.isEmpty())
         args << QString("--script-opts=%1").arg(scriptOpts.join(QStringLiteral(",")));
 
@@ -313,11 +502,12 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
     if (QUrl(url).host().endsWith(QStringLiteral(".plex.direct")))
         args << QStringLiteral("--tls-verify=no");
 
-    // Auto Crop: start with panscan=1 unless the current decode path can't crop.
-    // The Pi3 overlay (smooth) path blanks video under panscan, so suppress there —
-    // matching the 1080p Playback trade-off. The OSC CROP button still toggles live.
-    if (autoCropEnabled() && !cropUnavailable())
-        args << QStringLiteral("--panscan=1");
+    // Auto Fit is NOT decided here: stream geometry (YouTube, Plex, Jellyfin)
+    // is unknown at launch, so the fit is applied per load through IPC once mpv
+    // reports window + content geometry — see the "video-params/aspect"
+    // observer in onIpcReadyRead and applyAutoFit(). The OSC FILL button still
+    // toggles live, and hide-crop=1 (set below) hides it on crop-incapable
+    // decode paths.
 
     // Video Levels: the RGB range mpv converts YUV into. Emitted only when the
     // user has overridden it, so "Auto" leaves both mpv's own default and
@@ -337,6 +527,35 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
         const QByteArray out = m_process->readAll();
         if (!out.isEmpty())
             qWarning("[mpv] %s", out.trimmed().constData());
+    });
+    // FailedToStart is the one process error Qt does NOT follow with finished():
+    // locate() succeeded but the spawn itself failed (exec-format error, missing
+    // libs, ENOENT race, non-executable file). Without this handler the Player
+    // view waits for a playbackEnded that never comes (issue #110). Mirror the
+    // missing-bin / handoff-refusal bail-outs above: tear down, then a deferred
+    // synthetic end with reason "failed" — the views already branch on it.
+    // Other error kinds (Crashed, ...) still deliver finished() and stay on the
+    // normal onProcessFinished path.
+    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) return;
+        qWarning("[MpvController] mpv failed to start: %s — synthetic playbackEnded(failed)",
+                 qPrintable(m_process->errorString()));
+        m_connectTimer->stop();
+        m_watchdogTimer->stop();
+        m_ipc->abort();
+        QFile::remove(m_socketPath);
+        if (m_headlessMode) {
+            // acquire() may have handed us the display before start() failed.
+            // mpv never ran, so there is no pending KMS commit to defer for —
+            // releaseNow is a no-op when we don't hold the screen.
+            if (m_handoff) m_handoff->releaseNow(QLatin1String(kHandoffOwner));
+            m_headlessMode = false;
+        }
+        m_process->deleteLater();
+        m_process = nullptr;
+        QTimer::singleShot(0, this, [this]() {
+            emit playbackEnded(0, 0, QStringLiteral("failed"));
+        });
     });
 
     m_headlessMode = DisplayHandoff::isHeadless();
@@ -470,6 +689,16 @@ void MpvController::loadAndPlay(const QString &url, float startSeconds,
 }
 
 void MpvController::stop() {
+    m_pendingOsd.clear();
+    resetSeekHold();
+    // RES-01: an explicit stop is the only "stopped" exit that may clear a
+    // saved position. Mark intent in the controller: both the QML call path
+    // and the Pi's direct-IPC key path converge here.
+    if (!m_userStopIntent) {
+        m_userStopIntent = true;
+        emit userStopIntentChanged();
+    }
+
     if (m_ipc->state() == QLocalSocket::ConnectedState) {
         sendCommand({"quit"});
     } else if (m_process && m_process->state() != QProcess::NotRunning) {
@@ -477,12 +706,170 @@ void MpvController::stop() {
     }
 }
 
+void MpvController::forceStop() {
+    m_pendingOsd.clear();
+    resetSeekHold();
+    if (!m_userStopIntent) {
+        m_userStopIntent = true;
+        emit userStopIntentChanged();
+    }
+    if (!m_process || m_process->state() == QProcess::NotRunning) return;
+    m_process->terminate();
+    QPointer<QProcess> proc = m_process;
+    QTimer::singleShot(2000, this, [proc] {
+        if (proc && proc->state() != QProcess::NotRunning) proc->kill();
+    });
+}
+
 void MpvController::seekTo(int positionMs) {
     sendCommand({"seek", positionMs / 1000.0, "absolute+exact"});
 }
 
-void MpvController::sendKey(const QString &key) {
-    sendCommand({"keypress", key});
+void MpvController::sendKey(const QString &key, bool autoRepeat) {
+    // R-2 quit-intent keys are guaranteed-delivery: before the IPC socket reaches
+    // ConnectedState, ESC/BS/STOP route straight to forceStop() (terminate +
+    // QPointer-guarded SIGKILL escalation), reaping the child and emitting
+    // playbackEnded("stopped") so an early Back never orphans the spawned mpv
+    // (forever under --loop-playlist=inf). Post-connect they fall through to the
+    // policy below, which passes non-directional keys as a byte-identical
+    // "keypress", preserving the lua menu-esc/screensaver dismiss semantics.
+    if (key == QLatin1String("ESC") || key == QLatin1String("BS")
+        || key == QLatin1String("STOP")) {
+        if (m_ipc->state() != QLocalSocket::ConnectedState) {
+            forceStop();
+            return;
+        }
+    }
+    // Both key paths converge here: QML (window active) and the direct-IPC
+    // connect in main.cpp (mpv owns the screen). SeekHoldPolicy shapes taps
+    // into single exact seeks and holds into coalesced seeks,
+    // so a 10 presses/s held key can never backlog the demuxer again.
+    //
+    // #124: the remote's default directional keys reach QML with whatever
+    // autorepeat the OS/EGLFS supplies — absent on some remotes, mislabeled
+    // as fresh presses on others, variable-rate where present. Trusting that
+    // flag made the seek shaping engage inconsistently (a seek machine-gun, or
+    // a coalesce cadence that tracked the OS rate). MpvController now
+    // owns the hold: the FIRST keydown of a LEFT/RIGHT hold feeds the policy
+    // as before, and a private timer synthesizes every repeat tick at the
+    // InputManager cadence. Any further keydown for a key already held —
+    // repeat-flagged or mislabeled as fresh — is ignored, so the tick stream
+    // is deterministic on every key path. sendKeyUp ends the hold.
+    if (key ==QLatin1String("RIGHT") || key ==QLatin1String("LEFT")) {
+        const bool right = (key ==QLatin1String("RIGHT"));
+        bool &held = right ? m_rightHeld : m_leftHeld;
+        if (held)
+            return;   // the internal timer is the sole repeat source
+        // #133: a keydown arriving within the grace window after a release is
+        // the next pair of the SAME hold — continue it, do not restart (a
+        // restart would drop the accumulated seek and re-arm the 400 ms delay).
+        if (m_holdEndGraceTimer->isActive())
+            m_holdEndGraceTimer->stop();
+        held = true;
+        m_lastHeldKey = key;
+        executePolicyCommand(m_seekPolicy.press(key, autoRepeat));
+        syncSeekFlushTimer();
+        QTimer *t = right ? m_rightHoldTimer : m_leftHoldTimer;
+        // A first event already flagged as a repeat means the initial down
+        // was missed (e.g. the view gained focus mid-hold): the hold is in
+        // progress, so skip the initial delay.
+        t->start(autoRepeat ? kHoldRepeatIntervalMs : kHoldRepeatDelayMs);
+        return;
+    }
+    executePolicyCommand(m_seekPolicy.press(key, autoRepeat));
+    syncSeekFlushTimer();
+}
+
+void MpvController::sendKeyUp(const QString &key) {
+    // #133: the remote's autorepeat is press/release PAIRS, so a release is not
+    // proof the key is up — it may be the first half of the next pair. Defer the
+    // real release behind a short grace; a keydown within it continues the hold
+    // (sendKey stops the grace there), and the grace fires the release only
+    // after the pair stream has genuinely stopped. A release for a key that is
+    // not held is a spurious/stale event: ignore it rather than clearing state.
+    if (key ==QLatin1String("RIGHT")) {
+        if (!m_rightHeld) return;
+        m_rightHeld = false;
+        m_rightHoldTimer->stop();
+        m_holdEndGraceTimer->start();
+        return;
+    } else if (key ==QLatin1String("LEFT")) {
+        if (!m_leftHeld) return;
+        m_leftHeld = false;
+        m_leftHoldTimer->stop();
+        m_holdEndGraceTimer->start();
+        return;
+    }
+    executePolicyCommand(m_seekPolicy.release(key));
+    syncSeekFlushTimer();
+}
+
+void MpvController::onHoldEndGrace() {
+    // The pair stream stopped; the key is genuinely up. End the hold for real.
+    executePolicyCommand(m_seekPolicy.release(m_lastHeldKey));
+    syncSeekFlushTimer();
+}
+
+void MpvController::onHoldRepeatTick() {
+    auto *t = qobject_cast<QTimer *>(sender());
+    if (!t) return;
+    const bool right = (t == m_rightHoldTimer);
+    const bool held  = right ? m_rightHeld : m_leftHeld;
+    if (!held) {
+        t->stop();
+        return;
+    }
+    const QString key = right ? QStringLiteral("RIGHT") : QStringLiteral("LEFT");
+    executePolicyCommand(m_seekPolicy.press(key, true));
+    syncSeekFlushTimer();
+    t->start(kHoldRepeatIntervalMs);
+}
+
+void MpvController::onSeekFlush() {
+    executePolicyCommand(m_seekPolicy.flush());
+    syncSeekFlushTimer();
+}
+
+void MpvController::syncSeekFlushTimer() {
+    if (m_seekPolicy.flushTimerWanted()) {
+        if (!m_seekFlushTimer->isActive())
+            m_seekFlushTimer->start();
+    } else {
+        m_seekFlushTimer->stop();
+    }
+}
+
+void MpvController::resetSeekHold() {
+    m_seekPolicy.reset();
+    m_seekFlushTimer->stop();
+    // A stop/forceStop mid-hold must also end the physical-hold state, or the
+    // next keydown would be swallowed as a repeat of a hold that no longer
+    // exists (and a stranded timer would keep ticking into a dead session).
+    m_rightHeld = false;
+    m_leftHeld  = false;
+    m_lastHeldKey.clear();
+    m_holdEndGraceTimer->stop();
+    m_rightHoldTimer->stop();
+    m_leftHoldTimer->stop();
+}
+
+void MpvController::executePolicyCommand(const SeekHoldPolicy::Command &cmd) {
+    switch (cmd.kind) {
+    case SeekHoldPolicy::Command::Seek:
+        sendCommand({"seek", cmd.value, "relative+exact"});
+        break;
+    case SeekHoldPolicy::Command::Key:
+        sendCommand({"keypress", cmd.key});
+        break;
+    case SeekHoldPolicy::Command::None:
+        break;
+    }
+}
+
+void MpvController::showOscMenu() {
+    if (m_ipc->state() != QLocalSocket::ConnectedState)
+        return;   // no child owns the screen; nothing to surface
+    sendCommand({"script-message", "240mp-osd-menu-show"});
 }
 
 void MpvController::showOsdSkipPrompt() {
@@ -490,22 +877,114 @@ void MpvController::showOsdSkipPrompt() {
     sendCommand({"keypress", "DOWN"});
 }
 
+void MpvController::showChannelOsd(const QVariantMap &options) {
+    if (!m_hasChannelOsdScript) {
+        qWarning("[MpvController] channel banner requested but the script is missing");
+        return;
+    }
+
+    //
+    m_pendingOsd = options;
+    qDebug("[MpvController] channel banner queued: %s",
+           qPrintable(options.value("number").toString()));
+}
+
+void MpvController::showVolumeOsd(int level, bool muted) {
+    // Draw-only on purpose (#34): the level already lives in the system mixer and
+    // mpv plays through it, so writing mpv's own `volume` as well would attenuate
+    // twice (50% app x 50% mpv = 25% out). mpv keeps its volume; this renders the
+    // app's number while mpv owns the screen.
+    if (!m_hasMediaKeysScript)
+        return;
+    if (!m_ipc || m_ipc->state() != QLocalSocket::ConnectedState)
+        return;   // no child owns the screen: the QML bar is doing the drawing
+    sendCommand({"script-message", "240mp-volume-osd",
+                 QString::number(level), muted ? QStringLiteral("true") : QStringLiteral("false")});
+}
+
 void MpvController::clearOsdPrompt() {
     sendCommand({"script-message", "skip-overlay-state", "0"});
 }
 
 void MpvController::tryConnectIpc() {
-    if (m_ipc->state() == QLocalSocket::ConnectedState ||
-        m_ipc->state() == QLocalSocket::ConnectingState)
+    if (m_socketPath.isEmpty())   // IPC disabled: over-limit sun_path (T2)
         return;
+    if (m_ipc->state() == QLocalSocket::ConnectedState
+        || m_ipc->state() == QLocalSocket::ConnectingState) {
+        return;
+    }
     m_ipc->connectToServer(m_socketPath);
 }
 
 void MpvController::onIpcReadyRead() {
+    // A buffer full of unterminated data can never become a line: drop the peer
+    // instead of retaining it. canReadLine() is false for this case, so the
+    // loop below would otherwise never get a chance to reject it.
+    if (!m_ipc->canReadLine() && m_ipc->bytesAvailable() >= kMaxIpcLineBytes) {
+        qWarning("[MpvController] IPC line exceeds %lld bytes — closing socket",
+                 static_cast<long long>(kMaxIpcLineBytes));
+        m_ipc->close();
+        return;
+    }
     while (m_ipc->canReadLine()) {
-        const QByteArray line = m_ipc->readLine().trimmed();
+        QByteArray rawLine = m_ipc->readLine(kMaxIpcLineBytes + 1);
+        if (rawLine.size() > kMaxIpcLineBytes || !rawLine.endsWith('\n')) {
+            qWarning("[MpvController] IPC line exceeds %lld bytes — closing socket",
+                     static_cast<long long>(kMaxIpcLineBytes));
+            m_ipc->close();
+            return;
+        }
+        const QByteArray line = rawLine.trimmed();
         const QJsonObject obj = QJsonDocument::fromJson(line).object();
         if (obj.isEmpty()) continue;
+        // Window-size replies (Auto Fit display reads) echo our integer
+        // request_id and carry error:"success" on OK — only a real error string
+        // means unavailable. Compute the window aspect once both halves are in,
+        // then flush any content aspect that arrived out of order.
+        // NOTE: obj[key] / value() on Qt 6 returns a NON-NULL default for absent
+        // keys (empirically: isNull() is false for a missing "request_id"), so
+        // membership MUST be probed with contains() — isNull()-guards let every
+        // event line fall into this branch and swallow all event handling.
+        if (obj.contains(QStringLiteral("request_id"))) {
+            const int ridI = obj.value(QStringLiteral("request_id")).toInt();
+            if (ridI == 9001 || ridI == 9002) {
+                const QString err = obj["error"].toString();
+                if (!err.isEmpty() && err != QLatin1String("success")) {
+                    qWarning("[MpvController] auto-fit: display-size read failed: %s — fit stays off",
+                             qPrintable(err));
+                } else {
+                    const double v = obj["data"].toDouble();
+                    if (v > 0.0) {
+                        if (ridI == 9001) m_windowW = v; else m_windowH = v;
+                        if (m_windowW > 0.0 && m_windowH > 0.0 && m_windowAspect <= 0.0) {
+                            m_windowAspect = m_windowW / m_windowH;
+                            qInfo("[MpvController] auto-fit: display size known (%ux%u px, aspect %.3f)",
+                                  uint(m_windowW), uint(m_windowH), m_windowAspect);
+                            if (m_pendingContentAspect > 0.0) {
+                                applyAutoFit(m_pendingContentAspect);
+                                m_pendingContentAspect = 0.0;
+                            }
+                        }
+                    }
+                }
+            } else if (ridI == 9003) {
+                // per-file content aspect, sent at each playback-restart (see there)
+                const QString err = obj["error"].toString();
+                if (!err.isEmpty() && err != QLatin1String("success")) {
+                    qWarning("[MpvController] auto-fit: content aspect read failed for this file: %s — fit stays off for it",
+                             qPrintable(err));
+                } else {
+                    const double v = obj["data"].toDouble();
+                    if (v > 0.0) {
+                        if (m_windowAspect > 0.0)
+                            applyAutoFit(v);
+                        else
+                            m_pendingContentAspect = v;
+                    }
+                }
+            }
+            continue;
+        }
         const QString event = obj["event"].toString();
         // property-change is the hot path (fires many times per second), so test
         // it first; only other events pay for the end-file check below.
@@ -513,8 +992,29 @@ void MpvController::onIpcReadyRead() {
             // mpv reports why playback ended: "eof" (played to the end),
             // "quit"/"stop" (user exited), "error", etc. Remember the last one
             // so onProcessFinished can distinguish a natural finish from a quit.
-            if (event == "end-file") {
-                m_lastEndFileReason = obj["reason"].toString();
+            if (event == QLatin1String("end-file")) {
+                m_lastEndFileReason = obj[QStringLiteral("reason")].toString();
+                // A post-connect Back/ESC that actually quits mpv arrives as
+                // end-file reason "quit"/"stop". Record it here rather than on
+                // every ESC keypress: the same key also dismisses the OSC menu,
+                // and a menu dismiss must not later clear a saved marker.
+                // Pre-connect Back goes through forceStop(), which sets intent
+                // directly; both converge on the same flag.
+                if (m_lastEndFileReason == QLatin1String("quit")
+                    || m_lastEndFileReason == QLatin1String("stop")) {
+                    if (!m_userStopIntent) {
+                        m_userStopIntent = true;
+                        emit userStopIntentChanged();
+                    }
+                }
+            } else if (event == QLatin1String("video-reconfig")) {
+                // Fires at the output (re)configuration point of each file load —
+                // observed live in this app's session (event stream: file-loaded,
+                // property registrations, video-reconfig, playback-restart).
+                // Params are ready here and no frame has decoded yet, so the
+                // aspect read + static fit land before frame one, per file.
+                if (autoFitEnabled())
+                    sendCommand({"get_property", "video-params/aspect"}, 9003);
             } else if (event == "playback-restart" && m_pendingStartClear) {
                 // --start is a global option that mpv re-applies on *every* file load,
                 // and --loop-playlist reloads its entries on wrap. Left set, a resumed
@@ -544,7 +1044,9 @@ void MpvController::onIpcReadyRead() {
         m_lastIpcEventMs = QDateTime::currentMSecsSinceEpoch();
 
         const QString     name = obj["name"].toString();
-        const QJsonValue  data = obj["data"];
+        if (!obj.contains(QStringLiteral("data")))
+            continue; // registration line (property announced, no value yet)
+        const QJsonValue  data = obj.value(QStringLiteral("data"));
         if (data.isNull() || data.isUndefined()) continue; // property unavailable during shutdown
         if (name == "pause") {
             m_paused = data.toBool();
@@ -560,11 +1062,27 @@ void MpvController::onIpcReadyRead() {
         } else if (name == "playlist-pos") {
             m_playlistPos = int(val);
             emit playlistPosChanged(m_playlistPos);
+        } else if (name == "video-params/aspect") {
+            // Auto Fit: fires once per file load (and on every aspect-changing
+            // property update). Defer if the window size hasn't reported yet.
+            if (val > 0.0) {
+                if (m_windowAspect > 0.0)
+                    applyAutoFit(val);
+                else
+                    m_pendingContentAspect = val;
+            }
+        } else if (name == "volume") {
+            const int v = qBound(0, int(qRound(val)), 100);
+            if (v != m_volume) {
+                m_volume = v;
+                emit volumeChanged(v);
+            }
         }
     }
 }
 
 void MpvController::onProcessFinished() {
+    resetSeekHold();
     int exitCode = m_process ? m_process->exitCode() : -1;
     if (m_process) {
         const QByteArray remaining = m_process->readAll();
@@ -583,7 +1101,8 @@ void MpvController::onProcessFinished() {
     if (m_ipc->state() == QLocalSocket::ConnectedState)
         onIpcReadyRead();
     m_ipc->abort();
-    QFile::remove(m_socketPath);
+    if (!m_socketPath.isEmpty())
+        QFile::remove(m_socketPath);
     const int pos = m_position;
     const int dur = m_duration;
     m_position = 0;
@@ -603,17 +1122,20 @@ void MpvController::onProcessFinished() {
         // DisplayHandoff defers the DRM restore and VT switch (200 ms by
         // default) because mpv's last KMS atomic commit may still be pending in
         // the vc4 driver at the moment the process exits.
+        QPointer<MpvController> self = this;
         m_handoff->releaseDeferred(QLatin1String(kHandoffOwner),
-                                   [this, pos, dur, reason]() {
-            m_headlessMode = false;
-            emit playbackEnded(pos, dur, reason);
+                                   [self, pos, dur, reason]() {
+            if (!self) return;
+            self->m_headlessMode = false;
+            emit self->playbackEnded(pos, dur, reason);
         });
     } else {
         emit playbackEnded(pos, dur, reason);
     }
 }
 
-void MpvController::sendCommand(const QJsonArray &args) {
+void MpvController::sendCommand(const QJsonArray &args)
+{
     if (m_ipc->state() != QLocalSocket::ConnectedState) {
         qWarning("[MpvController] IPC not connected, dropping: %s",
                  QJsonDocument(QJsonObject{{"command", args}}).toJson(QJsonDocument::Compact).constData());
@@ -621,6 +1143,21 @@ void MpvController::sendCommand(const QJsonArray &args) {
     }
     QJsonObject cmd;
     cmd["command"] = args;
+    m_ipc->write(QJsonDocument(cmd).toJson(QJsonDocument::Compact) + "\n");
+}
+
+void MpvController::sendCommand(const QJsonArray &args, int requestId)
+{
+    // request_id is a TOP-LEVEL integer echo field (mpv 0.38+); it is not a
+    // command argument. Replies echo it verbatim; strings are deprecated.
+    if (m_ipc->state() != QLocalSocket::ConnectedState) {
+        qWarning("[MpvController] IPC not connected, dropping: %s",
+                 QJsonDocument(QJsonObject{{"command", args}}).toJson(QJsonDocument::Compact).constData());
+        return;
+    }
+    QJsonObject cmd;
+    cmd["command"] = args;
+    cmd["request_id"] = requestId;
     m_ipc->write(QJsonDocument(cmd).toJson(QJsonDocument::Compact) + "\n");
 }
 
@@ -684,7 +1221,7 @@ void MpvController::appendVideoArgs(QStringList &args) const {
                 args << "--vo=drm" << "--hwdec=v4l2m2m-copy";
         } else {
             // Pi 5 (Full KMS) and a safe fallback for unknown headless Linux for now.
-            // Note: Sometimes on Pi5+composite CRTs the Pi5 reports its composite raster 
+            // Note: Sometimes on Pi5+composite CRTs the Pi5 reports its composite raster
             // inconsistently (sometimes a narrow 704×432 instead of the standard 720×480i)
             // this can be accomodated for in mpv.conf via a monitorpixelaspect property or
             // in cmdline.txt/config.txt at the OS level vs hardcoding something here.
@@ -731,13 +1268,42 @@ void MpvController::setTargetDisplay(int index, const QString &screenName) {
     m_displayScreenName = screenName;
 }
 
-bool MpvController::autoCropEnabled() const {
+bool MpvController::autoFitEnabled() const {
     // Default OFF: only an explicit "On" opts in. Stored by Settings as a string
     // ("On"/"Off") via the list_single row, so compare on the string form.
     if (!m_appCore)
         return false;
-    const QVariant v = m_appCore->get_setting(QString(), "auto_crop");
+    const QVariant v = m_appCore->get_setting(QString(), "auto_fit");
     return v.toString().compare(QStringLiteral("On"), Qt::CaseInsensitive) == 0;
+}
+
+void MpvController::applyAutoFit(const double contentAspect)
+{
+    // The per-load fit decision (maintainer-refined): with AUTO FIT ON,
+    // a video with known geometry ALWAYS FILLS the display (panscan = 1) —
+    // bars are never produced, applied once at playback start; wider content is
+    // centered with its side columns permanently cropped, narrower content is
+    // scaled up and its vertical overflow center-cropped. No continuous re-framing.
+    // Pure fit verdict math lives in mpvfit (AutoFit.h); here we only wire the
+    // verdict to mpv. Nothing here is module-specific: Plex,
+    // Jellyfin/Emby, YouTube, and Local Files all inherit identical treatment
+    // through this one entry point. Suppressed on decode paths where panscan
+    // blanks the picture (same gate as the old auto-crop), and while geometry
+    // is unknown.
+    if (!autoFitEnabled() || cropUnavailable() || contentAspect <= 0.0 || m_windowAspect <= 0.0)
+        return;
+    const double panscan = mpvfit::fitPanscanTarget(contentAspect, m_windowAspect);
+    sendCommand({"set_property", "panscan", panscan});
+    // Reset pan so a previous file's sweep position (or a manual pan) cannot
+    // leak into this load's geometry decision.
+    sendCommand({"set_property", "video-pan-x", "0"});
+    // Static fill by design (maintainer decision): auto-fit right-sizes the frame
+    // ONCE at playback start (video-reconfig point, before frame one) and the
+    // frame stays still — no continuous re-framing, no pan sweep. Wider content
+    // is centered, its side columns permanently cropped.
+    // The verdict is the ground truth for this feature — visible, greppable.
+    qInfo("[MpvController] auto-fit verdict: content aspect %.3f vs display %.3f -> panscan %.2f, static centered fill",
+          contentAspect, m_windowAspect, panscan);
 }
 
 QString MpvController::videoOutputLevels() const {
@@ -768,4 +1334,3 @@ bool MpvController::hasSmoothPlaybackTradeoff() const {
     // the toggle would be a no-op there and is hidden.
     return m_videoProfile == VideoProfile::Pi3;
 }
-

@@ -1,4 +1,5 @@
 #include "EmbyBackend.h"
+#include "../../util/ConfigFile.h"
 
 #include <QFile>
 #include <QJsonArray>
@@ -15,8 +16,14 @@
 #include <QSysInfo>
 #include <QSet>
 #include <QRegularExpression>
+#include <QTimer>
+
+#include "util/JsonStateFile.h"
 
 static const QString kModuleId = QStringLiteral("com.240mp.emby");
+
+static const QString kReauthMessage = QStringLiteral(
+    "RE-AUTHENTICATION REQUIRED: stored credentials were damaged; sign in again");
 
 // Library CollectionTypes the module knows how to browse + play. Anything else
 // (music, books, photos, mixed/empty, etc.) is hidden from both the browse list
@@ -53,7 +60,9 @@ EmbyBackend::EmbyBackend(const QString &appRoot, const QString &dataRoot, QObjec
     , m_nam(new QNetworkAccessManager(this))
 {
     loadAuthState();
-    if (m_deviceId.isEmpty()) {
+    // A corrupt read is not a first run: minting a new id here would orphan the
+    // server-side device grant. Missing files still get a fresh identity.
+    if (m_deviceId.isEmpty() && !m_authQuarantined) {
         m_deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     }
     // Seed the change guard from the restored state so a token that is still
@@ -86,16 +95,33 @@ QString EmbyBackend::normalizeServerUrl(const QString &url) {
 }
 
 void EmbyBackend::loadAuthState() {
-    QFile f(m_dataRoot + "/emby_auth.json");
-    if (!f.open(QIODevice::ReadOnly))
-        return;
+    const QString path = m_dataRoot + "/emby_auth.json";
+    const jsonstate::LoadResult loaded = jsonstate::load(path);
 
-    QJsonParseError err;
-    QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-    if (err.error != QJsonParseError::NoError || !doc.isObject())
+    if (loaded.isCorrupt() || loaded.status == jsonstate::Status::ReadError) {
+        // load() has already moved the raw bytes aside for ParseError/NotObject.
+        // Never treat this as a missing file: routine saves stay blocked and a
+        // new deviceId must not be minted over the server-side grant.
+        m_authQuarantined = true;
+        if (loaded.isCorrupt()) {
+            const QString recovered = jsonstate::recoverStringField(loaded.raw, QStringLiteral("deviceId"));
+            if (!recovered.isEmpty())
+                m_deviceId = recovered;
+            qWarning() << "[EmbyBackend] emby_auth.json is corrupt; raw bytes preserved at"
+                       << loaded.quarantinePath << "- re-authentication required";
+        } else {
+            qWarning() << "[EmbyBackend] emby_auth.json could not be read:"
+                       << loaded.errorString << "- re-authentication required";
+        }
+        // Constructor runs before the QML connections exist, so report the
+        // reason on the next event-loop turn where Auth.qml can display it.
+        QTimer::singleShot(0, this, [this]() { emit errorOccurred(kReauthMessage); });
         return;
+    }
+    if (loaded.status == jsonstate::Status::Missing)
+        return; // first run — the constructor mints a fresh deviceId
 
-    QJsonObject auth = doc.object();
+    const QJsonObject auth = loaded.object;
     m_serverUrl  = normalizeServerUrl(auth["serverUrl"].toString());
     m_accessToken = auth["accessToken"].toString();
     m_userId     = auth["userId"].toString();
@@ -108,6 +134,25 @@ void EmbyBackend::loadAuthState() {
 }
 
 void EmbyBackend::saveAuthState() {
+    writeAuthState(false);
+}
+
+void EmbyBackend::saveAuthenticatedState() {
+    writeAuthState(true);
+}
+
+void EmbyBackend::writeAuthState(bool afterUserAuth) {
+    if (!afterUserAuth && m_authQuarantined) {
+        qWarning() << "[EmbyBackend] routine save refused: emby_auth.json is quarantined;"
+                   << "re-authentication required";
+        return;
+    }
+    // Only a successful user-initiated auth may write over quarantined state.
+    if (afterUserAuth && (m_accessToken.isEmpty() || m_userId.isEmpty() || m_serverUrl.isEmpty())) {
+        qWarning() << "[EmbyBackend] refusing to write auth state without a successful user authentication";
+        return;
+    }
+
     QJsonObject auth;
     auth["serverUrl"]   = m_serverUrl;
     auth["accessToken"] = m_accessToken;
@@ -116,14 +161,17 @@ void EmbyBackend::saveAuthState() {
     auth["serverName"]  = m_serverName;
     auth["deviceId"]    = m_deviceId;
 
-    QFile f(m_dataRoot + "/emby_auth.json");
-    if (!f.open(QIODevice::WriteOnly)) {
-        qWarning("[EmbyBackend] Could not write emby_auth.json: %s", qPrintable(f.errorString()));
+    const jsonstate::SaveResult saved = jsonstate::save(
+        m_dataRoot + "/emby_auth.json", auth,
+        afterUserAuth ? jsonstate::SaveMode::Explicit : jsonstate::SaveMode::Routine);
+    if (!saved.ok) {
+        qWarning() << "[EmbyBackend] Could not save emby_auth.json:" << saved.errorString;
         return;
     }
-    f.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-    f.write(QJsonDocument(auth).toJson(QJsonDocument::Indented));
-    f.close();
+    // The user has replaced the damaged state; QML may route to Libraries again.
+    // The .corrupt file stays as evidence and still blocks any routine rewrite.
+    if (afterUserAuth)
+        m_authQuarantined = false;
 }
 
 void EmbyBackend::clearAuthState() {
@@ -140,8 +188,12 @@ void EmbyBackend::clearAuthState() {
     // in-session re-login / QuickConnect creates one that will be synced with the 
     // new device we give access to on the server and it will persist until either
     // the user signs out or manually de-auths the device from the server end.
-    // saveAuthState() will recreate the file on the next successful login.
+    // The next successful sign-in writes the file again through the explicit
+    // (user-initiated) save path.
     m_deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    // A deliberate sign-out resolves any earlier quarantine: the next sign-in
+    // is user-initiated and writes through the explicit re-auth path.
+    m_authQuarantined = false;
     QFile::remove(m_dataRoot + "/emby_auth.json");
 }
 
@@ -150,14 +202,8 @@ void EmbyBackend::clearAuthState() {
 // ---------------------------------------------------------------------------
 
 QJsonObject EmbyBackend::loadConfig() const {
-    QFile f(m_dataRoot + "/config.json");
-    if (f.open(QIODevice::ReadOnly)) {
-        QJsonParseError err;
-        QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
-        if (err.error == QJsonParseError::NoError && doc.isObject())
-            return doc.object();
-    }
-    return {};
+    // CFG-01: shared policy reader (was a silent-fallback config.json read).
+    return cfgfile::load(m_dataRoot).doc;
 }
 
 QJsonObject EmbyBackend::moduleConfig() const {
@@ -189,6 +235,9 @@ int EmbyBackend::videoQualityMaxHeight() const {
 QNetworkRequest EmbyBackend::embyRequest(const QUrl &url) const {
     QNetworkRequest req(url);
     req.setRawHeader("Accept", "application/json");
+    // Idle-reset transfer timeout: a body that keeps progressing is fine, but
+    // a server that stops sending mid-response must not hang the library view.
+    req.setTransferTimeout(5000);
     // Emby's canonical auth header (Jellyfin renamed this to "Authorization").
     req.setRawHeader("X-Emby-Authorization", authHeaderValue(m_accessToken, m_deviceId).toLatin1());
     if (!m_accessToken.isEmpty())
@@ -258,10 +307,17 @@ QString EmbyBackend::get_user_name() {
 }
 
 QString EmbyBackend::get_auth_state() {
+    if (m_authQuarantined)
+        return QStringLiteral("reauth-required");
     return has_auth() ? QStringLiteral("authed") : QStringLiteral("none");
 }
 
 void EmbyBackend::check_auth() {
+    if (m_authQuarantined) {
+        emit errorOccurred(kReauthMessage);
+        notifyAuthState();
+        return;
+    }
     if (!has_auth()) {
         notifyAuthState();
         return;
@@ -351,6 +407,7 @@ void EmbyBackend::authenticate(const QString &serverUrl, const QString &username
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Emby-Authorization", authHeaderValue(QString(), m_deviceId).toLatin1());
@@ -363,6 +420,10 @@ void EmbyBackend::authenticate(const QString &serverUrl, const QString &username
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QByteArray respBody = reply->readAll();
 
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit errorOccurred("CONNECTION FAILED: " + reply->errorString());
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (status == 401)
                 emit errorOccurred("INCORRECT USERNAME OR PASSWORD");
@@ -398,13 +459,13 @@ void EmbyBackend::authenticate(const QString &serverUrl, const QString &username
                     QString name = infoData["ServerName"].toString();
                     if (!name.isEmpty()) {
                         m_serverName = name;
-                        saveAuthState();
+                        saveAuthenticatedState();
                     }
                 }
             });
         }
 
-        saveAuthState();
+        saveAuthenticatedState();
 
         // server_url is persisted to config.json by Root.qml (via appCore.save_setting)
         // once authStateChanged routes to Libraries — the single funnel for both the
@@ -438,6 +499,7 @@ void EmbyBackend::connect_authenticate(const QString &usernameOrEmail, const QSt
     QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Application", connectAppHeader().toLatin1());
@@ -450,6 +512,10 @@ void EmbyBackend::connect_authenticate(const QString &usernameOrEmail, const QSt
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         QByteArray respBody = reply->readAll();
 
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit connectFailed("CONNECTION FAILED: " + reply->errorString());
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             if (status == 401)
                 emit connectFailed("INCORRECT EMBY CONNECT EMAIL OR PASSWORD");
@@ -484,6 +550,7 @@ void EmbyBackend::fetchConnectServers() {
     { QUrlQuery q; q.addQueryItem("userId", m_connectUserId); url.setQuery(q); }
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Application", connectAppHeader().toLatin1());
     req.setRawHeader("X-Connect-UserToken", m_connectAccessToken.toLatin1());
@@ -491,6 +558,10 @@ void EmbyBackend::fetchConnectServers() {
     auto *reply = m_nam->get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit connectFailed("FAILED TO LOAD SERVERS: " + reply->errorString());
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             emit connectFailed("FAILED TO LOAD SERVERS: " + reply->errorString());
             return;
@@ -546,6 +617,7 @@ void EmbyBackend::connect_select_server(const QString &serverUrl, const QString 
     { QUrlQuery q; q.addQueryItem("format", "json"); q.addQueryItem("ConnectUserId", m_connectUserId); url.setQuery(q); }
 
     QNetworkRequest req(url);
+    req.setTransferTimeout(5000);
     req.setRawHeader("Accept", "application/json");
     req.setRawHeader("X-Application", connectAppHeader().toLatin1());
     req.setRawHeader("X-MediaBrowser-Token", accessKey.toLatin1());
@@ -557,6 +629,10 @@ void EmbyBackend::connect_select_server(const QString &serverUrl, const QString 
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            emit connectFailed("SERVER EXCHANGE FAILED (HTTP " + QString::number(status) + ")");
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             emit connectFailed("SERVER EXCHANGE FAILED (HTTP " + QString::number(status) + ")");
             return;
@@ -578,7 +654,7 @@ void EmbyBackend::connect_select_server(const QString &serverUrl, const QString 
 }
 
 void EmbyBackend::persistConnectAuthAndFinish() {
-    saveAuthState();
+    saveAuthenticatedState();
 
     // server_url is persisted to config.json by Root.qml (via appCore.save_setting)
     // on authStateChanged — same funnel as the direct sign-in path.
@@ -593,7 +669,7 @@ void EmbyBackend::persistConnectAuthAndFinish() {
                 QString name = QJsonDocument::fromJson(userReply->readAll()).object()["Name"].toString();
                 if (!name.isEmpty()) {
                     m_userName = name;
-                    saveAuthState();
+                    saveAuthenticatedState();
                 }
             }
         });
@@ -609,7 +685,7 @@ void EmbyBackend::persistConnectAuthAndFinish() {
                 QString name = QJsonDocument::fromJson(infoReply->readAll()).object()["ServerName"].toString();
                 if (!name.isEmpty()) {
                     m_serverName = name;
-                    saveAuthState();
+                    saveAuthenticatedState();
                 }
             }
         });
@@ -686,6 +762,21 @@ QVariantMap EmbyBackend::formatItem(const QJsonObject &item) const {
     QVariantList genres;
     for (const QJsonValue &v : item["Genres"].toArray())
         genres.append(v.toVariant());
+    // Emby carries studios as an array on newer servers and a bare string on
+    // older ones; read either, so the studio picker and seed filter work on
+    // both generations.
+    QVariantList studios;
+    for (const QJsonValue &v : item["Studios"].toArray())
+        studios.append(v.toVariant());
+    if (studios.isEmpty() && !item["Studio"].toString().isEmpty())
+        studios << item["Studio"].toString();
+    // The broadcast networks a show aired on, when the server carries them
+    // (Emby names the field the same way Jellyfin does). The presence walk
+    // feeds the index from here; Plex tags no networks, so those shows lean
+    // on TheTVDB and the resolver's own learning covers them.
+    QVariantList networks;
+    for (const QJsonValue &v : item["Networks"].toArray())
+        networks.append(v.toVariant());
 
     QVariantMap map;
     map["itemId"]          = item["Id"].toString();
@@ -702,6 +793,7 @@ QVariantMap EmbyBackend::formatItem(const QJsonObject &item) const {
     map["releaseDate"]    = releaseDate.isEmpty() ? premiereDate : releaseDate;
     map["year"]            = item["ProductionYear"].toVariant();
     map["genres"]          = genres;
+    map["studios"]         = studios;
     map["duration"]        = item["RunTimeTicks"].toDouble() / 10000.0;
     map["viewOffset"]      = userData["PlaybackPositionTicks"].toDouble() / 10000.0;
     map["played"]          = userData["Played"].toBool();
@@ -719,7 +811,6 @@ QVariantMap EmbyBackend::formatItem(const QJsonObject &item) const {
     return map;
 }
 
-
 // ---------------------------------------------------------------------------
 // Browse
 // ---------------------------------------------------------------------------
@@ -732,14 +823,36 @@ void EmbyBackend::load_libraries() {
 
     QUrl url(m_serverUrl + "/Users/" + m_userId + "/Views");
     auto *reply = embyGet(url);
+    // Bound the body before it is buffered: finished() runs only after the
+    // whole reply is in memory, so the cap has to ride on downloadProgress.
+    static const qint64 kMaxBodyBytes = 64 * 1024 * 1024;
+    static const int kMaxItems = 10000;
+    connect(reply, &QNetworkReply::downloadProgress, this,
+            [this, reply](qint64 received, qint64) {
+                if (received <= kMaxBodyBytes
+                    || reply->property("bodycapRejected").toBool())
+                    return;
+                reply->setProperty("bodycapRejected", true);
+                reply->abort();
+                emit errorOccurred(QStringLiteral("LIBRARY LOAD REJECTED: payload exceeds ")
+                                   + QString::number(kMaxBodyBytes)
+                                   + QLatin1String(" bytes"));
+            });
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
-            emit errorOccurred("LOAD LIBRARIES FAILED: " + reply->errorString());
+            // The abort above already reported its own typed error.
+            if (!reply->property("bodycapRejected").toBool())
+                emit errorOccurred("LOAD LIBRARIES FAILED: " + reply->errorString());
             return;
         }
 
         QJsonArray items = QJsonDocument::fromJson(reply->readAll()).object()["Items"].toArray();
+        if (items.size() > kMaxItems) {
+            emit errorOccurred(QStringLiteral("LIBRARY LOAD REJECTED: item count exceeds ")
+                               + QString::number(kMaxItems));
+            return;
+        }
         // Honour the user's library filter (Settings → Libraries). Empty map ==
         // never configured, so show everything; otherwise hide explicitly-disabled ones.
         QJsonObject libEnabled = moduleConfig()["libraries"].toObject();
@@ -815,7 +928,7 @@ void EmbyBackend::load_items(const QString &parentId, const QString &includeType
     // Browse rows only need title/year/overview/played state. Skip the heavy
     // per-item MediaSources/MediaStreams here (now that the list is unbounded) —
     // Item.qml re-fetches full detail via load_item_detail when an item is opened.
-    q.addQueryItem("fields", "Overview,Genres,UserData,SortName");
+    q.addQueryItem("fields", "Overview,Genres,Studios,UserData,SortName");
     if (!includeTypes.isEmpty())
         q.addQueryItem("includeItemTypes", includeTypes);
     if (!sortBy.isEmpty()) {
@@ -851,7 +964,7 @@ void EmbyBackend::load_item_detail(const QString &itemId) {
 
     QUrl url(m_serverUrl + "/Users/" + m_userId + "/Items/" + itemId);
     QUrlQuery q;
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
     url.setQuery(q);
 
     auto *reply = embyGet(url);
@@ -879,7 +992,7 @@ void EmbyBackend::load_children(const QString &itemId) {
     q.addQueryItem("recursive", "false");
     q.addQueryItem("includeItemTypes", "Season,Episode");
     q.addQueryItem("limit", "500");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
     q.addQueryItem("sortBy", "SortName");
     q.addQueryItem("sortOrder", "Ascending");
     url.setQuery(q);
@@ -916,7 +1029,7 @@ void EmbyBackend::load_boxset_children(const QString &parentId) {
     QUrlQuery q;
     q.addQueryItem("parentId", parentId);
     q.addQueryItem("recursive", "false");
-    q.addQueryItem("fields", "Overview,Genres,UserData,ChildCount,ReleaseDate,PremiereDate");
+    q.addQueryItem("fields", "Overview,Genres,Studios,UserData,ChildCount,ReleaseDate,PremiereDate");
     q.addQueryItem("sortBy", "SortName");
     q.addQueryItem("sortOrder", "Ascending");
     url.setQuery(q);
@@ -951,7 +1064,7 @@ void EmbyBackend::load_folder_children(const QString &parentId) {
     QUrlQuery q;
     q.addQueryItem("parentId", parentId);
     q.addQueryItem("recursive", "false");
-    q.addQueryItem("fields", "Overview,Genres,UserData,ChildCount,SortName");
+    q.addQueryItem("fields", "Overview,Genres,Studios,UserData,ChildCount,SortName");
     q.addQueryItem("sortBy", "SortName");
     q.addQueryItem("sortOrder", "Ascending");
     url.setQuery(q);
@@ -1021,7 +1134,7 @@ void EmbyBackend::load_episodes(const QString &seriesId, const QString &seasonId
     QUrlQuery q;
     q.addQueryItem("userId", m_userId);
     q.addQueryItem("seasonId", seasonId);
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
     q.addQueryItem("enableUserData", "true");
     q.addQueryItem("limit", "500");
     // No sortBy: Emby accepts the param but has no aired-order sort value, and
@@ -1056,7 +1169,7 @@ void EmbyBackend::load_continue_watching() {
     QUrlQuery q;
     q.addQueryItem("mediaTypes", "Video");   // required on Emby — see load_libraries
     q.addQueryItem("limit", "20");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
     url.setQuery(q);
 
     auto *reply = embyGet(url);
@@ -1085,7 +1198,7 @@ void EmbyBackend::load_up_next() {
     QUrlQuery q;
     q.addQueryItem("userId", m_userId);
     q.addQueryItem("limit", "20");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
     q.addQueryItem("enableUserData", "true");
     url.setQuery(q);
 
@@ -1117,7 +1230,7 @@ void EmbyBackend::load_series_next_up(const QString &seriesId) {
     q.addQueryItem("userId", m_userId);
     q.addQueryItem("seriesId", seriesId);
     q.addQueryItem("limit", "1");
-    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+    q.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
     q.addQueryItem("enableUserData", "true");
     url.setQuery(q);
 
@@ -1141,8 +1254,15 @@ void EmbyBackend::load_series_next_up(const QString &seriesId) {
 // ---------------------------------------------------------------------------
 
 void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSourceId,
-                                       int audioStreamIndex, int subtitleStreamIndex,
-                                       bool forceTranscode) {
+                                   int audioStreamIndex, int subtitleStreamIndex,
+                                   bool forceTranscode) {
+    get_playback_url(itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex,
+                     forceTranscode, int(StreamFlow::None), 0);
+}
+
+void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSourceId,
+                                   int audioStreamIndex, int subtitleStreamIndex,
+                                   bool forceTranscode, int flow, quint64 generation) {
     if (!has_auth()) {
         emit errorOccurred("NOT AUTHENTICATED");
         return;
@@ -1301,7 +1421,7 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
     auto *reply = embyPost(url, QJsonDocument(body).toJson(QJsonDocument::Compact));
     // [dev] qDebug("[EmbyBackend] PlaybackInfo POST %s audio=%d sub=%d bitrate=%d",
     // [dev]        qPrintable(itemId), audioStreamIndex, subtitleStreamIndex, videoQualityBitrate());
-    connect(reply, &QNetworkReply::finished, this, [this, reply, itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex, directPlay]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, itemId, mediaSourceId, audioStreamIndex, subtitleStreamIndex, directPlay, flow, generation]() {
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError) {
             emit errorOccurred("PLAYBACK INFO FAILED: " + reply->errorString());
@@ -1372,7 +1492,8 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
                 }
                 m_forceSdrTranscodeCap = true;
                 get_playback_url(itemId, mediaSourceId, audioStreamIndex,
-                                 keptSubtitle, /*forceTranscode=*/true);
+                                 keptSubtitle, /*forceTranscode=*/true,
+                                 flow, generation);
                 return;
             }
         }
@@ -1402,7 +1523,8 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
             report_playback_start(itemId, mediaSourceId,
                                   audioStreamIndex >= 0 ? QString::number(audioStreamIndex) : QString(),
                                   subtitleStreamIndex >= 0 ? QString::number(subtitleStreamIndex) : QString());
-            emit streamUrlReady(directUrl);
+            if (flow == int(StreamFlow::None)) emit streamUrlReady(directUrl);
+            else emit streamUrlReadyTagged(directUrl, flow, generation);
             return;
         }
 
@@ -1485,7 +1607,8 @@ void EmbyBackend::get_playback_url(const QString &itemId, const QString &mediaSo
         report_playback_start(itemId, mediaSourceId,
                               audioStreamIndex >= 0 ? QString::number(audioStreamIndex) : QString(),
                               subtitleStreamIndex >= 0 ? QString::number(subtitleStreamIndex) : QString());
-        emit streamUrlReady(fullUrl);
+        if (flow == int(StreamFlow::None)) emit streamUrlReady(fullUrl);
+        else emit streamUrlReadyTagged(fullUrl, flow, generation);
     });
 }
 
@@ -1523,7 +1646,7 @@ void EmbyBackend::load_next_episode(const QString &currentItemId) {
         QUrl epUrl(m_serverUrl + "/Shows/" + seriesId + "/Episodes");
         QUrlQuery epQ;
         epQ.addQueryItem("userId", m_userId);
-        epQ.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,UserData");
+        epQ.addQueryItem("fields", "MediaSources,MediaStreams,Overview,Genres,Studios,UserData");
         epQ.addQueryItem("enableUserData", "true");
         epQ.addQueryItem("limit", "500");
         epUrl.setQuery(epQ);
@@ -1834,4 +1957,19 @@ void EmbyBackend::fetchSegments(const QString &itemId) {
 
         emit segmentsReady(itemId, segments);
     });
+}
+
+QString EmbyBackend::image_url(const QString &itemId, const QString &tag,
+                         int width, int height) const {
+    const QString id = itemId.trimmed();
+    if (id.isEmpty() || m_serverUrl.isEmpty()) return {};
+
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("maxWidth"),  QString::number(qBound(16, width,  1920)));
+    q.addQueryItem(QStringLiteral("maxHeight"), QString::number(qBound(16, height, 1080)));
+    if (!tag.trimmed().isEmpty()) q.addQueryItem(QStringLiteral("tag"), tag.trimmed());
+    if (!m_accessToken.isEmpty())  q.addQueryItem(QStringLiteral("api_key"), m_accessToken);
+
+    return m_serverUrl + QStringLiteral("/Items/") + id
+         + QStringLiteral("/Images/Primary?") + q.query(QUrl::FullyEncoded);
 }

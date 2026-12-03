@@ -32,9 +32,16 @@ public slots:
     void onSettingChanged(const QString &moduleId, const QString &key, const QVariant &value);
 
 private:
+    // LOCAL-FILES-HISTORY-CLOBBER-01: the load outcome must be cached on EVERY
+    // read. A corrupt file is quarantined and then write-protected until a
+    // confirmed reset; an uncached status silently degrades to "writable" and
+    // the next save overwrites the corrupt original with a one-entry map.
+    enum class HistoryLoadStatus { Unknown, Ok, Missing, Corrupt };
+
     QString m_appRoot;
     QString m_dataRoot;
     QString m_mediaRoot;
+    mutable HistoryLoadStatus m_lastLoadStatus = HistoryLoadStatus::Unknown;
 
     QString      historyFilePath() const;
     QVariantMap  loadHistory() const;

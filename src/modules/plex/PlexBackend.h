@@ -3,6 +3,7 @@
 #include <QVariant>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QPointer>
 #include <QTimer>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -14,6 +15,20 @@ class PlexBackend : public QObject {
     Q_OBJECT
 public:
     explicit PlexBackend(const QString &appRoot, const QString &dataRoot, QObject *parent = nullptr);
+    ~PlexBackend() override;
+
+    // Cookie carried on a stream-URL request and echoed on the tagged reply.
+    // 0 is an untagged legacy caller; 1 is a channel preview, 2 a tune. The
+    // values travel as a plain int in the signal, so keep them identical in
+    // every backend and in VirtualChannelsBackend.
+    enum class StreamFlow : int { None = 0, Preview = 1, Tune = 2 };
+
+    // Test-only seams for PLEX-JWT-REFRESH-LATCH-01. The URL setter redirects
+    // plex.tv auth traffic at a loopback fixture; the watchdog setter clamps
+    // to [300, 60000] ms so a test can never disable the watchdog. Neither has
+    // a production caller.
+    static void setPlexTvUrlForTests(const QString &url);
+    void setAuthWatchdogMsForTests(int ms);
 
     // Sync — no HTTP
     Q_INVOKABLE QString  get_auth_state();
@@ -23,9 +38,22 @@ public:
     Q_INVOKABLE void     build_stream_url(const QString &ratingKey,
                                           const QString &partKey,
                                           const QString &sessionId);
+    // Tagged overload for the virtual-channels caller. The cookie is echoed
+    // on streamUrlReadyTagged; the legacy signal stays for QML consumers.
+    Q_INVOKABLE void     build_stream_url(const QString &ratingKey,
+                                          const QString &partKey,
+                                          const QString &sessionId,
+                                          int flow, quint64 generation);
+    Q_INVOKABLE QString  video_quality() const;
+    Q_INVOKABLE void     stop_transcode(const QString &sessionId);
+    Q_INVOKABLE void     ping_transcode(const QString &sessionId);
 
     // Auth flow
     Q_INVOKABLE void start_pin_auth();
+    // Ends an in-progress device-PIN poll when the auth view goes away
+    // (module exit or hand-off to the next auth step); the next
+    // start_pin_auth() begins a fresh one.
+    Q_INVOKABLE void stop_pin_auth();
     Q_INVOKABLE void load_users_from_cache();
     // pin is only supplied on a retry, after plex.tv has told us the profile
     // needs one (see userPinRequired). It is never stored.
@@ -106,6 +134,10 @@ public:
                                        const QString &sessionId,
                                        const QString &audioId, const QString &subtitleId,
                                        int offsetMs);
+    Q_INVOKABLE void request_transcode(const QString &ratingKey, const QString &partKey,
+                                       const QString &sessionId,
+                                       const QString &audioId, const QString &subtitleId,
+                                       int offsetMs, int flow, quint64 generation);
     Q_INVOKABLE void update_timeline(const QString &ratingKey, const QString &partKey,
                                      const QString &state, int timeMs, int durationMs);
     Q_INVOKABLE void set_audio_stream(const QString &streamId, const QString &partId);
@@ -122,6 +154,8 @@ public:
     // Stops the live transcode for sessionId and forgets the tuned key, so the
     // server can release the tuner. Called on exit and before a channel change.
     Q_INVOKABLE void stop_live_session(const QString &sessionId);
+
+    Q_INVOKABLE QString image_url(const QString &thumb, int width, int height) const;
 
     // Settings dynamic options
     Q_INVOKABLE void getUsers();
@@ -158,6 +192,16 @@ signals:
     void itemLoaded(const QVariant &detail);
     void showYearReady(const QString &showRatingKey, int year);
     void streamUrlReady(const QString &url, const QString &plexToken);
+    // Same answer with the request cookie attached. VirtualChannelsBackend
+    // listens here so a reply from a cancelled preview cannot land in a tune.
+    void streamUrlReadyTagged(const QString &url, const QString &plexToken,
+                              int flow, quint64 generation);
+    // The server has taken a subtitle selection for a part; a transcode asked
+    // for before it lands burns what the part said before.
+    void subtitleStreamSet(const QString &partId);
+    void audioStreamSet(const QString &partId);      // the same, for the audio selection
+    // A transcode session is gone; one started before that carries its decision.
+    void transcodeStopped(const QString &sessionId);
     void childrenLoaded(const QVariant &items);
     void extrasLoaded(const QVariant &items);
     void inProgressEpisodeLoaded(const QVariant &item);
@@ -174,13 +218,27 @@ signals:
     void errorOccurred(const QString &message);
 
 private:
+    friend class PlexJwtRefreshRegressionTest;
+    friend struct Rig;
+    void startTranscode(const QString &ratingKey, const QString &partKey,
+                        const QString &sessionId, const QString &audioId,
+                        const QString &subtitleId, int offsetMs);
+    void startTranscode(const QString &ratingKey, const QString &partKey,
+                        const QString &sessionId, const QString &audioId,
+                        const QString &subtitleId, int offsetMs,
+                        int flow, quint64 generation);
     // Auth file I/O
     QJsonObject loadAuth() const;
     void saveAuth(const QJsonObject &auth) const;
 
     // Config file helpers (shared with AppCore)
     QJsonObject loadConfig() const;
-    void saveConfig(const QJsonObject &cfg) const;
+    bool saveConfig(const QJsonObject &cfg) const;
+
+    // PLEX-RESPONSE-BODY-CAP-01: stream a reply into a bounded buffer before
+    // any fromJson()/readAll() call. Emits a typed errorOccurred and returns
+    // ok=false on rejection; the caller must not emit a partial item model.
+    QByteArray readCappedReply(QNetworkReply *reply, bool *ok);
 
     // Plex HTTP helpers
     QNetworkRequest plexRequest(const QUrl &url, const QString &token) const;
@@ -289,6 +347,11 @@ private:
     void checkAndRefreshOnStartup(std::function<void()> callback);
     void migrateLegacyToken(std::function<void()> callback);
     void refreshJwt(std::function<void(bool ok)> callback);
+    // Single finalizer for every auth terminal branch. gen is checked before
+    // touching any state, so a watchdog abort cannot be double-finalized by a
+    // late finished signal.
+    void finishRefresh(quint64 gen, bool ok);
+    void onAuthWatchdogTimeout();
 
     // 498 retry
     void handle498(std::function<void()> retryOp);
@@ -303,6 +366,15 @@ private:
     QString m_pendingPinId;
     QString m_clientId;          // cached after first load
     bool    m_refreshInFlight  = false;
+    // PLEX-JWT-REFRESH-LATCH-01: generation invalidates late finished lambdas,
+    // QPointer auto-nulls an aborted reply, and the watchdog is the hard total
+    // deadline for the two-hop exchange (the 5 s transport deadline is only
+    // inactivity-based and resets on every arriving byte).
+    quint64 m_refreshGeneration = 0;
+    QPointer<QNetworkReply> m_authReply;
+    QTimer  m_authWatchdog;
+    std::function<void(bool)> m_refreshCallback;
+    int     m_authWatchdogMs = 15000;
     bool    m_deviceVerified   = false; // set after first successful plex.tv check per session
     bool    m_serverAuthRetried = false; // guards the one-shot token re-fetch on a PMS 401
 

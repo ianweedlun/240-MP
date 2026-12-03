@@ -14,6 +14,11 @@ class JellyfinBackend : public QObject {
 public:
     explicit JellyfinBackend(const QString &appRoot, const QString &dataRoot, QObject *parent = nullptr);
 
+    // Request cookie echoed on streamUrlReadyTagged. 0 = untagged legacy,
+    // 1 = channel preview, 2 = channel tune. Keep values in sync with Plex,
+    // Emby and VirtualChannelsBackend (they travel as a plain int).
+    enum class StreamFlow : int { None = 0, Preview = 1, Tune = 2 };
+
     // Auth
     Q_INVOKABLE bool has_auth();
     Q_INVOKABLE QString get_server_name();
@@ -44,6 +49,9 @@ public:
     Q_INVOKABLE void get_playback_url(const QString &itemId, const QString &mediaSourceId,
                                        int audioStreamIndex, int subtitleStreamIndex,
                                        bool forceTranscode = false);
+    Q_INVOKABLE void get_playback_url(const QString &itemId, const QString &mediaSourceId,
+                                       int audioStreamIndex, int subtitleStreamIndex,
+                                       bool forceTranscode, int flow, quint64 generation);
     Q_INVOKABLE void load_next_episode(const QString &currentItemId);
     Q_INVOKABLE void update_playback_progress(const QString &itemId, const QString &mediaSourceId, qint64 positionTicks, bool isPaused);
     Q_INVOKABLE void report_playback_stopped(const QString &itemId, const QString &mediaSourceId, qint64 positionTicks, bool failed = false);
@@ -55,6 +63,8 @@ public:
 
     // URL helpers for QML
     Q_INVOKABLE QString get_access_token() const { return m_accessToken; }
+    Q_INVOKABLE QString image_url(const QString &itemId, const QString &tag,
+                                  int width, int height) const;
 
     // Settings
     Q_INVOKABLE QString get_auth_state();
@@ -85,6 +95,7 @@ signals:
     // Resume-or-next-unwatched episode for a series (empty map if none)
     void seriesNextUpReady(const QVariantMap &detail);
     void streamUrlReady(const QString &url);
+    void streamUrlReadyTagged(const QString &url, int flow, quint64 generation);
     void dynamicOptionsReady(const QString &key, const QVariant &options);
     void segmentsReady(const QString &itemId, const QVariantList &segments);
     void errorOccurred(const QString &message);
@@ -126,6 +137,10 @@ private:
     int m_lastSubLangIdx = -1;
     bool m_capabilitiesProbed = false;
     bool m_hasCapability = false;
+    // Set when jellyfin_auth.json was quarantined on load. A corrupt file must
+    // not be rewritten by a routine save; only a successful user-initiated
+    // re-authentication may replace it.
+    bool m_authStateCorrupt = false;
 
     static QString normalizeServerUrl(const QString &url);
 
@@ -141,7 +156,11 @@ private:
     void ignoreSslErrors(QNetworkReply *reply) const;
 
     void loadAuthState();
-    void saveAuthState();
+    // A routine save must never replace quarantined auth state: that is the
+    // silent-sign-out / orphaned-device path. AfterUserAuth is the one explicit
+    // write window, opened only by successful user-initiated Quick Connect.
+    enum class AuthSaveMode { Routine, AfterUserAuth };
+    void saveAuthState(AuthSaveMode mode = AuthSaveMode::Routine);
     void clearAuthState();
 
     QJsonObject loadConfig() const;

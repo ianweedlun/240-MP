@@ -34,6 +34,42 @@ local A_OPAQUE = "&H00&"
 local A_TRANS  = "&HFF&"
 local A_DIM    = "&H99&"  -- 40% opacity for unfocused seek fill
 
+-- SponsorBlock default palette (hex table from ajayyy/SponsorBlock src/config.ts
+-- barTypes, GPL-3.0 prior art; ASS colors are BGR so the RRGGBB hexes below are
+-- byte-reversed). "Intermission" has no barTypes entry upstream — it inherits
+-- preview's blue, matching SponsorBlock's own category page grouping.
+local SB_TICK = {
+    Sponsor      = "&H00D400&",  -- #00d400
+    ["Self promo"] = "&H00FFFF&", -- #ffff00
+    Intro        = "&HFFFF00&",  -- #00ffff
+    Outro        = "&HED0202&",  -- #0202ed
+    Intermission = "&HD68F00&",  -- #008fd6 (inherits preview)
+    Preview      = "&HD68F00&",  -- #008fd6
+    Filler       = "&HFF0073&",  -- #7300ff
+    Interaction  = "&HFF00CC&",  -- #cc00ff
+}
+local SB_TICK_W = 3  -- tick width in OSD px
+
+-- mpv derives an external track's title from its filename, and for the
+-- --audio-file=/sidecar handoff (YouTube split streams) that "filename" is the
+-- raw googlevideo URL: the query tail ("webm&rqh=1&clen=...&sig=...==") comes
+-- through verbatim and wraps the OSD info row into a wall of debug garbage
+-- (Ian review, Nov 5). Titles carrying URL punctuation are junk — drop them;
+-- real track names (COMMENTARY, ENGLISH, Jellyfin subinfo names) survive.
+local function clean_title(s)
+    if s == nil or s == "" then return "" end
+    if s:find("[&=?/:]") or s:find("%%") then return "" end
+    if s:len() > 40 then return s:sub(1, 37) .. "..." end
+    return s
+end
+
+-- The info rows draw at a single ASS position with no wrap control; a long
+-- concatenation spills across lines at the screen edge. Cap keeps one line.
+local function fit_oneline(s)
+    if s:len() > 60 then return s:sub(1, 57) .. "..." end
+    return s
+end
+
 local function get_audio_str()
     -- Transcoded stream: read track info passed explicitly from QML
     local transcode_audio = mp.get_opt("transcode-audio")
@@ -44,7 +80,7 @@ local function get_audio_str()
 
     local id = mp.get_property_number("current-tracks/audio/id", 0)
     if id == 0 then return "(NONE)" end
-    local title    = (mp.get_property("current-tracks/audio/title", "") or ""):upper()
+    local title    = clean_title(mp.get_property("current-tracks/audio/title", "") or ""):upper()
     local lang     = (mp.get_property("current-tracks/audio/lang",  "") or ""):upper()
     local codec    = (mp.get_property("current-tracks/audio/codec", "") or ""):upper()
     local channels = mp.get_property_number("current-tracks/audio/audio-channels", 0)
@@ -75,7 +111,7 @@ local function get_sub_str()
     if ext ~= "" and subinfo[ext] and subinfo[ext] ~= "" then
         return tostring(subinfo[ext]):upper()
     end
-    local title = (mp.get_property("current-tracks/sub/title", "") or ""):upper()
+    local title = clean_title((mp.get_property("current-tracks/sub/title", "") or "")):upper()
     local lang  = (mp.get_property("current-tracks/sub/lang",  "") or ""):upper()
     local codec = (mp.get_property("current-tracks/sub/codec", "") or ""):upper()
     local parts = {}
@@ -114,6 +150,20 @@ local btn_actions = {
     function() mp.command("playlist-next") end,
 }
 
+-- The AUDIO button is drawn only where there is a track to move to. A module
+-- that cycles for itself says how many it has; one that says nothing keeps
+-- the button, as before.
+local function has_audio_choice()
+    if audio_cycle then
+        return (tonumber(mp.get_opt("audio-tracks")) or 2) > 1
+    end
+    local n = 0
+    for _, t in ipairs(mp.get_property_native("track-list", {})) do
+        if t.type == "audio" then n = n + 1 end
+    end
+    return n > 1
+end
+
 local function has_subtitle_tracks()
     -- Burned-in transcode subs never appear in the track list.
     if sub_cycle then return true end
@@ -129,7 +179,7 @@ local function has_playlist()
 end
 
 -- Set by MpvController on decode paths where --panscan blanks the video
--- (Pi 3 overlay path with 1080p Playback ON) — the CROP button would be a no-op.
+-- (Pi 3 overlay path with 1080p Playback ON) — the FILL button would be a no-op.
 local hide_crop = mp.get_opt("hide-crop") == "1"
 
 local function build_left_btns(has_sub, has_pl, bar_w)
@@ -139,12 +189,14 @@ local function build_left_btns(has_sub, has_pl, bar_w)
             mp.commandv("script-message", "skip-segment")
         end}
     end
-    btns[#btns + 1] = {label="AUDIO", width=math.floor(bar_w * 0.109375), action=btn_actions[1]}
+    if has_audio_choice() then
+        btns[#btns + 1] = {label="AUDIO", width=math.floor(bar_w * 0.109375), action=btn_actions[1]}
+    end
     if has_sub then
         table.insert(btns, {label="SUBTITLE", width=math.floor(bar_w * 0.15625), action=btn_actions[2]})
     end
     if not hide_crop then
-        table.insert(btns, {label="CROP", width=math.floor(bar_w * 0.090625), action=btn_actions[3]})
+        table.insert(btns, {label="FILL", width=math.floor(bar_w * 0.090625), action=btn_actions[3]})
     end
     if has_pl then
         table.insert(btns, {label="<", width=math.floor(bar_w * 0.055), action=btn_actions[5]})
@@ -230,9 +282,9 @@ local function draw_menu()
     local info_lh  = math.floor(info_fs * 1.5)
     local info_y   = math.floor(wh * 0.125)
 
-    draw_text(ass, lm, info_y, 4, "AUDIO: " .. get_audio_str(), info_fs, C_WHITE, A_OPAQUE)
+    draw_text(ass, lm, info_y, 4, "AUDIO: " .. fit_oneline(get_audio_str()), info_fs, C_WHITE, A_OPAQUE)
     if has_sub then
-        draw_text(ass, lm, info_y + info_lh, 4, "SUBTITLE: " .. get_sub_str(),  info_fs, C_WHITE, A_OPAQUE)
+        draw_text(ass, lm, info_y + info_lh, 4, "SUBTITLE: " .. fit_oneline(get_sub_str()), info_fs, C_WHITE, A_OPAQUE)
     end
 
     -- ── Row 1: Time text ──────────────────────────────────────────
@@ -259,8 +311,62 @@ local function draw_menu()
                   C_WHITE, fill_alpha, 0, C_WHITE)
     end
 
+    -- SponsorBlock marks. Ranges arrive via script-opts in RAW source seconds
+    -- ("start-end:Label:kind;..."); the EDL's skip cuts shrink the virtual
+    -- timeline, so positions must subtract every cut that ends at/before them.
+    -- Skip -> solid tick at the jump landing; Mark -> dim band over the range.
+    local sb = mp.get_opt("sb-ranges")
+    if sb and total > 0 then
+        local items, cuts = {}, {}
+        for item in sb:gmatch("[^;]+") do
+            local a, b, label, kind =
+                item:match("^([%d%.]+)%-([%d%.]+):([^:]+):(%a+)$")
+            if a then
+                table.insert(items, { a = tonumber(a), b = tonumber(b),
+                                      label = label, kind = kind })
+                if kind == "skip" then
+                    table.insert(cuts, { s = tonumber(a), e = tonumber(b) })
+                end
+            end
+        end
+        table.sort(cuts, function(x, y) return x.s < y.s end)
+        local function shift_before(x)
+            local sh = 0
+            for _, cut in ipairs(cuts) do
+                if cut.e <= x + 0.0001 then
+                    sh = sh + (cut.e - cut.s)
+                end
+            end
+            return sh
+        end
+        for _, it in ipairs(items) do
+            local col = SB_TICK[it.label]
+            if col then
+                if it.kind == "skip" then
+                    local vx = it.b - shift_before(it.b)
+                    if vx >= 0 and vx <= total then
+                        local tx = lm + inset + math.floor(inner_w * (vx / total))
+                        draw_rect(ass, tx, bar_y + inset, SB_TICK_W, bar_h - 2 * inset,
+                                  col, A_OPAQUE, 0, col)
+                    end
+                else
+                    local vs = it.a - shift_before(it.a)
+                    local ve = it.b - shift_before(it.b)
+                    if ve > vs and vs < total and ve > 0 then
+                        vs = math.max(0, vs)
+                        ve = math.min(total, ve)
+                        local tx = lm + inset + math.floor(inner_w * (vs / total))
+                        local tw = math.max(2, math.floor(inner_w * ((ve - vs) / total)))
+                        draw_rect(ass, tx, bar_y + inset, tw, bar_h - 2 * inset,
+                                  col, A_DIM, 0, col)
+                    end
+                end
+            end
+        end
+    end
+
     -- ── Row 3: Buttons ────────────────────────────────────────────
-    -- Left group: [SKIP], AUDIO, [SUBTITLE], [CROP], [< >]
+    -- Left group: [SKIP], AUDIO, [SUBTITLE], [FILL], [< >]
     local stop_idx = #left_btns + 1
     local bx = lm
     for i, btn in ipairs(left_btns) do

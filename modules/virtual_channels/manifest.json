@@ -1,0 +1,64 @@
+{
+  "id": "com.240mp.virtual_channels",
+  "name": "CHANNELS",
+  "icon": "assets/images/logo.svg",
+  "entry_point_qml": "views/Root.qml",
+  "settings": [
+    {
+      "key": "enabled",
+      "label": "Enabled",
+      "type": "toggle",
+      "default": "OFF",
+      "description": "Show CHANNELS on the main menu."
+    },
+    {
+      "key": "manage",
+      "label": "Manage Channels",
+      "type": "submenu",
+      "view": "modules/virtual_channels/views/Manage.qml",
+      "description": "Add, edit, reorder, or remove channels."
+    },
+    {
+      "key": "media_directory",
+      "label": "Media Folder",
+      "type": "directory_browser",
+      "default": "",
+      "description": "Folder for local videos and breaks."
+    },
+    {
+      "key": "channels.weather",
+      "label": "Weather Channel",
+      "type": "toggle",
+      "default": "OFF",
+      "requires_module": "com.240mp.weather",
+      "description": "Include the Weather channel on the dial."
+    },
+    {
+      "key": "guide.autoscroll",
+      "label": "Auto-Scroll Guide",
+      "type": "toggle",
+      "default": "ON",
+      "description": "Scroll the guide continuously while idle."
+    },
+    {
+      "key": "guide.preview",
+      "label": "Channel Preview",
+      "type": "list_single",
+      "options": [
+        "Video",
+        "Artwork",
+        "Off"
+      ],
+      "default": "Video",
+      "description": "Show live video or artwork while browsing the guide."
+    },
+    {
+      "key": "guide.music",
+      "label": "Guide Music",
+      "type": "toggle",
+      "default": "OFF",
+      "requires_module": "com.240mp.weather",
+      "description": "Play Weather music over the guide."
+    }
+  ]
+}

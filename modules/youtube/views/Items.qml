@@ -31,7 +31,10 @@ FocusScope {
     Component.onCompleted: {
         var subsStatus = youtubeBackend.check_subscriptions()
         var plStatus = youtubeBackend.check_playlists()
-        if (!subsStatus.ok && !plStatus.ok) {
+        // Plan D: a signed-in account needs no upstream files — the tabs are
+        // served by the device-flow account lists instead of being file-gated.
+        var signedIn = youtubeBackend.check_signin().signedIn === true
+        if (!signedIn && !subsStatus.ok && !plStatus.ok) {
             // A file that exists but failed its check has the more actionable
             // error; with no files at all, point at both options.
             if (subsStatus.fileExists)
@@ -39,19 +42,22 @@ FocusScope {
             else if (plStatus.fileExists)
                 errorMessage = plStatus.error
             else
-                errorMessage = "REQUIRED FILES NOT FOUND\n\n"
-                             + "ADD YOUTUBE_SUBSCRIPTIONS.TXT OR YOUTUBE_PLAYLISTS.TXT\n\n"
+                errorMessage = "NOTHING WIRED UP YET\n\n"
+                             + "PAIR YOUTUBE IN SIGN-IN SETTINGS,\n"
+                             + "OR ADD YOUTUBE_SUBSCRIPTIONS.TXT / YOUTUBE_PLAYLISTS.TXT\n\n"
                              + "PLEASE SEE THE WIKI FOR DETAILS"
             return
         }
         var list = []
         if (subsStatus.ok)
             list.push("Subscriptions", "Channels")
-        if (plStatus.ok)
+        else if (signedIn)
+            list.push("Subscriptions") // account feed; channels stay file-based
+        if (plStatus.ok || signedIn)
             list.push("Playlists")
-        if (youtubeBackend.getWatchLater().length > 0)
+        if (youtubeBackend.getWatchLater().length > 0 || signedIn)
             list.push("Watch Later")
-        if (youtubeBackend.getHistory().length > 0)
+        if (youtubeBackend.getHistory().length > 0 || signedIn)
             list.push("History")
         items = list
         var restore = navListState.currentIndex !== undefined ? navListState.currentIndex : 0
@@ -94,7 +100,7 @@ FocusScope {
     }
 
     // List
-    ListView {
+    RowTrackingListView {
         id: itemList
         model: itemsRoot.items
         visible: !isLoading && errorMessage === ""

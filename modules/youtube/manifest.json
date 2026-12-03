@@ -4,7 +4,6 @@
   "icon": "assets/images/logo.svg",
   "version": "1.0",
   "entry_point_qml": "views/Root.qml",
-
   "settings": [
     {
       "key": "enabled",
@@ -16,14 +15,21 @@
       "key": "playback_resolution",
       "label": "Playback Resolution",
       "type": "list_single",
-      "options": ["480p", "720p", "1080p"],
+      "options": [
+        "480p",
+        "720p",
+        "1080p"
+      ],
       "default": "480p"
     },
     {
       "key": "resume_playback",
       "label": "Resume Playback",
       "type": "list_single",
-      "options": ["Ask", "Always"],
+      "options": [
+        "Ask",
+        "Always"
+      ],
       "default": "Ask"
     },
     {
@@ -38,6 +44,20 @@
       "label": "Display Shorts",
       "type": "toggle",
       "default": "ON"
+    },
+    {
+      "key": "sponsor_settings",
+      "label": "SponsorBlock",
+      "type": "submenu",
+      "submenu_view": "views/SponsorSettings.qml",
+      "description": "Set per-category segment controls to either Off/Mark/Skip."
+    },
+    {
+      "key": "device_sign_in",
+      "label": "Sign In on YouTube",
+      "type": "submenu",
+      "submenu_view": "views/SignIn.qml",
+      "description": "Peform device code login to Youtube."
     },
     {
       "key": "delete_watch_later",

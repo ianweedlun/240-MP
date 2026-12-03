@@ -1,0 +1,105 @@
+name: Sync .hermes.md
+on:
+  push:
+    branches: [dev]
+    paths: ['.hermes.md', '.github/workflows/sync-hermes.yml']
+  # Allow a manual retry when a transient remote rejection interrupts the loop.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  sync:
+    name: Mirror .hermes.md to all branches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4.2.2
+        with:
+          fetch-depth: 0
+          ref: dev
+
+      # A doc commit pushed onto a branch that is the head of an open `pi-test` PR
+      # fires pull_request.synchronize on pi-rc.yml, which rebuilds and REBOOTS the
+      # Pi — i.e. a docs-only mirror would kill a CRT test in progress. Record those
+      # heads and leave them stale until the PR closes: dev is the source, and the
+      # first doc push after the merge syncs them again.
+      - name: List open pi-test PR heads (mirror must skip them)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          HEADS=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/${{ github.repository }}/pulls?state=open&per_page=100" \
+            | jq -r '.[] | select(any(.labels[]?; .name == "pi-test")) | .head.ref' | sort -u | paste -sd' ' -)
+          echo "pi-test PR heads (not mirrored): ${HEADS:-none}"
+          echo "HEADS=$HEADS" >> "$GITHUB_ENV"
+
+      - name: Sync .hermes.md to all branches
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # All remote branches except HEAD, main (upstream mirror), dev (source),
+          # and beta (Merge guard blocks direct pushes — its doc arrives on the
+          # next owner-merged dev->beta promotion PR).
+          BRANCHES=$(git for-each-ref --format='%(refname)' 'refs/remotes/origin/' \
+            | grep -vE '^refs/remotes/origin/(HEAD|main|dev|beta)$' \
+            | sed 's|^refs/remotes/origin/||')
+
+          # One branch failing must not abandon the rest. GitHub occasionally
+          # rejects a push with a storage error ("unable to write file .../pack",
+          # "unable to rename temporary '*.pack' file"); on 2026-12-03 that
+          # aborted the whole loop and every later branch stayed stale. Retry per
+          # branch, keep going, and fail the job at the end so the failure is
+          # still visible instead of silent.
+          FAILED=""
+          for BRANCH in $BRANCHES; do
+            git show-ref --verify --quiet "refs/remotes/origin/$BRANCH" || continue
+
+            case " $HEADS " in
+              *" $BRANCH "*)
+                echo "$BRANCH: head of an open pi-test PR — mirror skipped (a doc commit here fires pi-rc = redeploy + reboot mid-test)"
+                continue ;;
+            esac
+
+            # Skip branches whose doc blobs already match dev (both files)
+            if git diff --quiet "origin/$BRANCH:.hermes.md" "origin/dev:.hermes.md" 2>/dev/null; then
+              echo "$BRANCH: doc blobs already in sync"
+              continue
+            fi
+
+            if ! git checkout -B "$BRANCH" "origin/$BRANCH" 2>/dev/null; then
+              echo "$BRANCH: checkout failed — skipped"
+              FAILED="$FAILED $BRANCH"
+              continue
+            fi
+
+            git show "origin/dev:.hermes.md" > .hermes.md
+            git add .hermes.md
+            if git diff --cached --quiet; then
+              echo "$BRANCH: nothing to commit"
+              continue
+            fi
+            git commit -q -m "docs: sync .hermes.md from dev (auto-sync)"
+
+            PUSHED=0
+            for ATTEMPT in 1 2 3; do
+              if git push origin "$BRANCH"; then PUSHED=1; break; fi
+              echo "$BRANCH: push attempt $ATTEMPT failed — retrying"
+              sleep $((ATTEMPT * 5))
+            done
+            if [ "$PUSHED" = "1" ]; then
+              echo "$BRANCH: synced"
+            else
+              echo "$BRANCH: SYNC FAILED after 3 attempts"
+              FAILED="$FAILED $BRANCH"
+            fi
+          done
+
+          if [ -n "$FAILED" ]; then
+            echo "branches left stale:$FAILED"
+            exit 1
+          fi
+          echo "all branches in sync"

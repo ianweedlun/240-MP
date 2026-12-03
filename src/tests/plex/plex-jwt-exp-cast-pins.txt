@@ -1,0 +1,45 @@
+===== BEGIN jwtExpClaim lines=418-426 sha256=51d974810c8d4174fb5cf9a7b8a1b889b1c1b3b5580e699d7eb16b2702d24faa =====
+qint64 PlexBackend::jwtExpClaim(const QString &jwt) {
+    QStringList parts = jwt.split('.');
+    if (parts.size() < 2) return 0;
+    QByteArray payload = QByteArray::fromBase64(
+        parts[1].toLatin1(),
+        QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+    QJsonObject obj = QJsonDocument::fromJson(payload).object();
+    return static_cast<qint64>(obj["exp"].toDouble());
+}
+===== END jwtExpClaim =====
+===== BEGIN castDecision lines=570-601 sha256=acabd3eb446a6644bf01ba987db2acf28dc3d7e693cf094052e6670eb8791180 =====
+    }
+
+    // Check expiry
+    qint64 exp = static_cast<qint64>(auth["jwt_exp"].toDouble());
+    if (exp == 0) exp = jwtExpClaim(token);
+    qint64 now = QDateTime::currentSecsSinceEpoch();
+
+    // After the JWT is confirmed valid (fresh or freshly refreshed), verify the
+    // device is still registered with plex.tv. A 401 from the resources endpoint
+    // means the device was deauthorized via the Plex admin UI. Check runs once
+    // per session; subsequent load_libraries calls skip it via m_deviceVerified.
+    auto proceed = [this, callback]() {
+        if (m_deviceVerified) { callback(); return; }
+        auto *reply = plexGet(QUrl(PLEX_TV + "/api/v2/resources"), accountToken());
+        connect(reply, &QNetworkReply::finished, this, [this, reply, callback]() {
+            reply->deleteLater();
+            int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (status == 401) {
+                qWarning("[PlexBackend] Device no longer authorized — triggering reauth");
+                emit authRevoked();
+                return;
+            }
+            m_deviceVerified = true;
+            callback();
+        });
+    };
+
+    if (exp == 0 || now >= exp - 86400) {
+        // Expired or within 24h — refresh proactively, then verify
+        refreshJwt([proceed](bool) { proceed(); });
+    } else {
+        proceed();
+===== END castDecision =====

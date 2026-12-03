@@ -82,20 +82,77 @@ FocusScope {
         return videos.filter(function(v) { return !v.isShort })
     }
 
+    // Issue #28 plan A round 4: whenever a list is presented, hand its front
+    // rows to the backend's speculative warm-up. One chained yt-dlp resolve at
+    // a time caches signed URL pairs while the user reads/browses the list, so
+    // picking a row plays via the direct-URL path at the mpv-init floor
+    // instead of paying a cold resolve. Already fresh/in-flight rows are skipped
+    // backend-side; calling here is cheap and idempotent.
+    // Journal gate for list surfaces (issue #28): every rendered list states its
+    // source path + row count in /tmp/240mp_state.log so a remote run proves
+    // account-vs-file paths without screenshots.
+    function noteRows(path, count) {
+        if (!appCore.telemetryEnabled())
+            return
+        appCore.note_state("yt-rows", "view=" + mode + " path=" + path + " rows=" + count
+            + " shorts=" + (appCore.get_setting(moduleRoot.moduleId, "display_shorts") === false ? "off" : "on"))
+    }
+
+    function warmUpItems() {
+        // Whole list: the backend warms URL pairs for a whole page (bounded)
+        // and prefetches segment windows for every id (bounded). Picking any
+        // row then finds both its pair and its EDL already on file.
+        var ids = []
+        for (var i = 0; i < items.length; ++i) {
+            var it = items[i]
+            if (it && it.videoId)
+                ids.push(it.videoId)
+        }
+        if (ids.length === 0)
+            return
+        var resolution = appCore.get_setting(moduleRoot.moduleId, "playback_resolution") || "480p"
+        youtubeBackend.warmListPlayback(ids, resolution)
+    }
+
+    // Issue #28 plan D: a pending signed-in account-list request falls back to
+    // the file/RSS path on error (upstream compatibility when auth dies).
+    property bool pendingAccountLoad: false
+
     Component.onCompleted: {
-        if (mode === "watchlater") {
-            items = youtubeBackend.getWatchLater()
-            restoreListIndex()
-        } else if (mode === "history") {
-            items = youtubeBackend.getHistory()
-            restoreListIndex()
+        if (mode === "watchlater" || mode === "history") {
+            // Signed in (plan D): the account list from the device flow. Not
+            // signed in: the local files, upstream semantics unchanged.
+            if (youtubeBackend.check_signin().signedIn === true) {
+                pendingAccountLoad = true
+                isLoading = true
+                youtubeBackend.loadAccountList(mode)
+            } else {
+                items = mode === "watchlater" ? youtubeBackend.getWatchLater()
+                                              : youtubeBackend.getHistory()
+                restoreListIndex()
+                warmUpItems()
+            }
         } else {
             isLoading = true
             errorMessage = ""
-            if (mode === "feed")
+            if (mode === "feed") {
+                // Signed in or not, one loader: when signed in, the backend
+                // now builds the feed from a live FEchannels roster + wave-capped
+                // RSS union — FEsubscriptions on the TV client is a server-precomputed
+                // cache (probe: 28/30 newest uploads missing, tiles out of order).
                 youtubeBackend.load_subscriptions_feed()
-            else if (mode === "playlist")
-                youtubeBackend.load_playlist_videos(playlistId)
+            } else if (mode === "playlist") {
+                // Signed in: account browse (fast, session-token truth); the
+                // yt-dlp file path stays for signed-out users and as the
+                // error fallback (see onErrorOccurred below).
+                if (youtubeBackend.check_signin().signedIn === true) {
+                    pendingAccountLoad = true
+                    isLoading = true
+                    youtubeBackend.loadAccountPlaylistVideos(playlistId)
+                } else {
+                    youtubeBackend.load_playlist_videos(playlistId)
+                }
+            }
             else
                 youtubeBackend.load_channel_videos(channelId)
         }
@@ -108,27 +165,87 @@ FocusScope {
             if (itemsRoot.mode !== "feed")
                 return
             itemsRoot.isLoading = false
+            // signed-in loads now ride the roster+RSS union (backend chose it);
+            // signed-out remains the legacy subscription-file path.
+            itemsRoot.noteRows(youtubeBackend.check_signin().signedIn === true ? "union" : "file", videos.length)
             itemsRoot.items = itemsRoot.filterShorts(videos)
             itemsRoot.restoreListIndex()
+            itemsRoot.warmUpItems()
         }
 
         function onChannelVideosLoaded(loadedChannelId, videos) {
             if (itemsRoot.mode !== "channel" || loadedChannelId !== itemsRoot.channelId)
                 return
             itemsRoot.isLoading = false
+            itemsRoot.noteRows("file", videos.length)
             itemsRoot.items = itemsRoot.filterShorts(videos)
             itemsRoot.restoreListIndex()
+            itemsRoot.warmUpItems()
         }
 
         function onPlaylistVideosLoaded(loadedPlaylistId, videos) {
             if (itemsRoot.mode !== "playlist" || loadedPlaylistId !== itemsRoot.playlistId)
                 return
+            itemsRoot.noteRows(itemsRoot.pendingAccountLoad ? "account" : "file", videos.length)
+            itemsRoot.pendingAccountLoad = false // shared signal: account path or file path
             itemsRoot.isLoading = false
             itemsRoot.items = itemsRoot.filterShorts(videos)
             itemsRoot.restoreListIndex()
+            itemsRoot.warmUpItems()
+        }
+
+        function onAccountFeedLoaded(videos) {
+            if (itemsRoot.mode !== "feed")
+                return
+            itemsRoot.pendingAccountLoad = false
+            itemsRoot.isLoading = false
+            itemsRoot.noteRows("account", videos.length)
+            itemsRoot.items = itemsRoot.filterShorts(videos)
+            itemsRoot.restoreListIndex()
+            itemsRoot.warmUpItems()
+        }
+
+        function onAccountHistoryLoaded(videos) {
+            if (itemsRoot.mode !== "history")
+                return
+            itemsRoot.pendingAccountLoad = false
+            itemsRoot.isLoading = false
+            itemsRoot.noteRows("account", (videos || []).length)
+            itemsRoot.items = videos || []
+            itemsRoot.restoreListIndex()
+            itemsRoot.warmUpItems()
+        }
+
+        function onAccountWatchLaterLoaded(videos) {
+            if (itemsRoot.mode !== "watchlater")
+                return
+            itemsRoot.pendingAccountLoad = false
+            itemsRoot.isLoading = false
+            itemsRoot.noteRows("account", (videos || []).length)
+            itemsRoot.items = videos || []
+            itemsRoot.restoreListIndex()
+            itemsRoot.warmUpItems()
         }
 
         function onErrorOccurred(msg) {
+            if (itemsRoot.pendingAccountLoad) {
+                // Auth list failed — fall back to the upstream source instead
+                // of failing the whole view (device flow is an upgrade path).
+                itemsRoot.pendingAccountLoad = false
+                if (itemsRoot.mode === "history") {
+                    itemsRoot.isLoading = false
+                    itemsRoot.items = youtubeBackend.getHistory()
+                    itemsRoot.noteRows("file-authfallback", itemsRoot.items.length)
+                } else if (itemsRoot.mode === "watchlater") {
+                    itemsRoot.isLoading = false
+                    itemsRoot.items = youtubeBackend.getWatchLater()
+                } else if (itemsRoot.mode === "feed") {
+                    youtubeBackend.load_subscriptions_feed()
+                } else if (itemsRoot.mode === "playlist") {
+                    youtubeBackend.load_playlist_videos(itemsRoot.playlistId)
+                }
+                return
+            }
             if (itemsRoot.mode !== "feed" && itemsRoot.mode !== "channel" && itemsRoot.mode !== "playlist")
                 return
             itemsRoot.isLoading = false
@@ -184,7 +301,7 @@ FocusScope {
     }
 
     // List
-    ListView {
+    RowTrackingListView {
         id: itemList
         model: itemsRoot.items
         opacity: wlOverlayVisible ? 0.3 : 1
@@ -196,6 +313,22 @@ FocusScope {
         height: root.sh * 0.525
         clip: true
         focus: true
+
+        // Focused-row segment prefetch: the highlighted row is the one about to
+        // be played, so ask for its window even when the bulk prefetch cap left
+        // it out (long playlists, fast scrolling).
+        onCurrentIndexChanged: {
+            var it = itemsRoot.items[itemList.currentIndex]
+            if (it && it.videoId) {
+                youtubeBackend.requestSponsorSegments(it.videoId)
+                // The highlighted row is the one about to be played: warm its
+                // URL pair too, so a cold pick can still take the direct path.
+                // Idempotent — resolvePlayback no-ops when a pair is fresh or
+                // the row is already queued/in flight.
+                var res = appCore.get_setting(moduleRoot.moduleId, "playback_resolution") || "480p"
+                youtubeBackend.resolvePlayback(it.videoId, res)
+            }
+        }
 
         delegate: Item {
             width: itemList.width

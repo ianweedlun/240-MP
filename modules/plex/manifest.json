@@ -45,7 +45,8 @@
     },
     {
       "key": "video_quality",
-      "label": "Video Quality",
+      "label": "Maximum Quality",
+      "description": "Maximum video quality before transcoding",
       "type": "list_single",
       "options_source": "dynamic",
       "options_slot": "getVideoQualities",

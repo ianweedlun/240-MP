@@ -5,6 +5,7 @@
 #include <QVariantList>
 #include <QJsonObject>
 #include <QStringList>
+#include <QElapsedTimer>
 #include <functional>
 
 class QNetworkAccessManager;
@@ -20,9 +21,12 @@ class QLocalSocket;
 // property like current.temperature is already "66°" and the view stays dumb.
 //
 // The location comes from $DATA_ROOT/weather_location.txt: a plain file rather
-// than a setting, because the manifest schema has no free-text type and an
-// on-screen keyboard for a value you set once would be worse. A place name is
-// geocoded via Open-Meteo (no API key); an explicit "lat, lon" is taken as-is.
+// than a settings value, because names stay free-form (Open-Meteo geocodes
+// them, no API key) and extra lines are the "Other Locations" extras. The
+// LOCATION setting (#37) is the one UI-editable path into this file: the
+// glyph-grid picker composes an explicit "lat, lon" spec and the backend
+// applies it as a rewrite of the primary line, re-resolving live. An explicit
+// "lat, lon" line is taken as-is; a name is geocoded.
 class WeatherBackend : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString     locationName     READ locationName     NOTIFY dataChanged)
@@ -64,6 +68,12 @@ public:
 
     bool musicPlaying() const;
 
+    // Read-only view of the current music-IPC connect sequence. Lets a status
+    // UI (or a C++ test) tell "still retrying" from "gave up" without reaching
+    // into the timers. Both reset on every startMusic() re-arm.
+    int  musicIpcAttempts() const { return m_musicIpcAttempts; }
+    bool musicIpcExhausted() const { return m_musicIpcExhausted; }
+
     // Absolute path to weather_location.txt, so the setup screen can say exactly
     // where to put it.
     Q_INVOKABLE QString location_file_path() const;
@@ -84,14 +94,42 @@ public:
     // Pause/resume in place over mpv's IPC socket, so the current track survives
     // the toggle. Session-only: it deliberately does not write the setting.
     Q_INVOKABLE void toggleMusic();
+    // Bounded, self-draining read policy for the background-music IPC socket.
+    // mpv commands carry no request_id, so replies and events are read to
+    // completion and discarded — without this, Qt retains every reply for the
+    // lifetime of the process. Also the seam the drain regression test uses.
+    static void configureIpcReadPolicy(QLocalSocket *socket);
+    // The music plays at full and lets the system mixer be the volume, so the
+    // only thing left to move it here is ducking under the guide's preview.
+    // A ducked track fades to silence and back; nothing else touches it.
+    Q_INVOKABLE void duck_music(bool ducked, int ms = 400);
 
     // options_slot for the "displays" multiselect. Ids match Weather.qml's
     // allScreens list.
     Q_INVOKABLE void getDisplays();
 
+    // The LOCATION setting (#37): the glyph-grid picker composes an
+    // explicit "lat, lon" spec and saves it as the setting value; the
+    // backend applies it by rewriting weather_location.txt and re-resolving
+    // live, so the forecast follows without a relaunch.
+    Q_INVOKABLE void setLocation(const QString &spec);
+    // For the picker's COMMIT gate: whether a composed spec parses as
+    // explicit coordinates. Name lines geocode on file edit, but the
+    // picker only composes coordinates, so only those are accepted.
+    Q_INVOKABLE bool looksLikeCoordinates(const QString &spec) const;
+    // For the picker header: the current primary location line
+    // (empty when no location file exists).
+    Q_INVOKABLE QString primaryLocationLine() const;
+
 signals:
     void dataChanged();
     void musicStateChanged();
+    // Background-music IPC could not be established within the retry budget.
+    // reason ∈ {refused, no_server, access, timeout, socket, unknown}.
+    // Emitted at most once per startMusic() sequence, deferred to the next
+    // event-loop turn. Audio keeps playing; only duck/pause/volume control is
+    // lost, so callers must not swap the view or stop mpv on this.
+    void musicIpcFailed(const QString &reason);
     // reason ∈ {missing, unreadable, empty, notfound, network}
     void locationError(const QString &reason);
     void fetchError(const QString &message);
@@ -105,7 +143,24 @@ private:
     QJsonObject moduleConfig() const;
     bool        useUsUnits() const;
 
+    // Raw AQ values (metric EU scale and US scale) so a units change reformats
+    // immediately instead of leaving the previous scale's number on screen.
+    // -1 means "no reading from this scale yet".
+    void fetchAirQuality();
+    void applyAirQuality();
+    double m_aqiEu = -1.0;
+    double m_aqiUs = -1.0;
+
+    // A LOCATION change retires everything derived from the old point: station
+    // cache, last observation, extras, air quality and displayed data. The
+    // epoch also invalidates replies already in flight from that point.
+    void retireLocationState();
+
     void resolveLocation();
+    // Applies the LOCATION setting: rewrite the primary line of
+    // weather_location.txt with the composed spec, keeping the extra
+    // lines, then re-resolve through the very same path start() uses.
+    void applyLocationSetting(const QString &spec);
     void geocode(const QString &rawLine);
     // '#'-commented, one-entry-per-line config files: the location list and the
     // music playlist share the format, so they share the reader.
@@ -164,6 +219,10 @@ private:
     // that finish out of order cannot overwrite the newest snapshot.
     quint64 m_weatherRequestGeneration = 0;
     quint64 m_otherRequestGeneration = 0;
+    // Incremented only by a LOCATION change. Async replies capture it so a
+    // superseded point can never write its station/observation/AQ data into
+    // the new point's snapshot.
+    quint64 m_locationEpoch = 0;
 
     // Resolved location, cached for the life of the process. Deliberately not
     // persisted: the project writes config.json only on direct user
@@ -208,8 +267,28 @@ private:
     QProcess     *m_music       = nullptr;
     QLocalSocket *m_musicIpc    = nullptr;
     QTimer       *m_musicConnect = nullptr;
+    // Connect budget for this startMusic() sequence. The sequence id
+    // invalidates a failure emit queued just before a re-arm or a late connect.
+    int           m_musicIpcAttempts = 0;
+    bool          m_musicIpcExhausted = false;
+    quint64       m_musicIpcSequence = 0;
+    QElapsedTimer m_musicIpcDeadline;
     QString       m_musicSocketPath;
     bool          m_musicPaused = false;
+    double        m_musicApplied = 100.0;
+    bool          m_musicDucked  = false;
+    double        m_musicFadeTo  = 100.0;
+    double        m_musicFadeStep = 0.0;
+    QTimer       *m_musicFade    = nullptr;
+    // Shared by the connect timeout, the socket error handler and the deadline
+    // check: stops the timer once, defers the emit, suppresses duplicates.
+    void          failMusicIpc(const QString &reason);
+    // Write-side flood guard: a fade writes one command per timer tick, and a
+    // peer that stops reading lets QLocalSocket queue them without bound.
+    bool          m_musicVolumeDeferred = false;   // newest volume awaiting buffer room
+    bool          m_musicWriteDrainConnected = false;
+    void          applyMusicVolume();
+    void          startMusicFade(double target, int ms);
 
     QVariantMap  m_current;
     QVariantList m_forecast;
