@@ -1,0 +1,205 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 36872ed..d0fe20d 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -9,6 +9,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
+ - Fix: `isHttpUrl()` checks the resolved scheme (`http`/`https`, lowercased) at BOTH collection points — AUDIO renditions and variants — after resolution against `baseUrl`; a sole non-http(s) variant yields an empty playlist, never a local path. Relative-URI resolution and every healthy case are unchanged.
+ - Gates: checked-in two-sided `yt-hls-scheme-guard` CTest compiles a sha256-pinned pre-fix RED header beside the shipped GREEN header from identical driver source; RED leaks all 6 discriminators, GREEN blocks all 6 and keeps all 10 healthy controls byte-identical. Mutation controls fail the gate when either guard path is removed or GREEN is built from pre-fix text. `yt-hls-scheme-guard` + `yt-hls-select` 2/2; 16/16 relevant YouTube HLS tests; full suite 116/117 with the sole `palette-consistency` failure a build-dir CWD artifact (6/6 from source CWD); mpv probe logs zero `Opening 'file:` lines on the patched shape versus one on the pre-fix control. CI green on `b3187dd`.
+ 
++### Fixed — YouTube: reply bodies no longer buffer unbounded (YT-BROWSE-BODY-UNCAPPED-01)
++- Root cause: each YouTube/OAuth reply was read with `reply->readAll()` in a `finished()` slot, so a 16 MiB body topped the process peak at 3.2–4.1× the body size before any size check.
++- Fix: added a `drainBounded()`/`captureBounded()`/`finishBounded()` helper that reads the reply incrementally from `readyRead` as it arrives; the reply is aborted (distinct `BodyTooLarge` error) once the cap is exceeded, so an oversize body is refused mid-flight and never accumulates beyond cap+one chunk. No unrelated request, auth, or cache logic changed.
++- Caps recorded in the commit message: `kBrowseMaxResponseBytes = 4 MiB` (playlist browse `:616`, `finishBrowsePage` `:2227`), `kOauthMaxResponseBytes = 64 KiB` (device-code `:2024`, pair-poll `:2066`, refresh `:2127`), `kSponsorMaxResponseBytes = 1 MiB` (sponsor `:1344`, unchanged existing cap).
++- Gates: checked-in lab arms on loopback (no real endpoints) — healthy arms reach all six normal terminals; oversize-16 MiB arms refuse/bound (peak VmHWM delta ~2–12 MB vs ~55–67 MB pre-fix); sponsor-control refuses with a bounded read that does not scale with body size above the cap; continuation page 2+ driven via loopback fixture and still works with the cap. `yt-negative-cache-backend-tests` builds green.
++
+ ### Fixed — Local files: corrupt resume history no longer silently clobbered (LOCAL-FILES-HISTORY-CLOBBER-01)
+ - Root cause: `LocalFilesBackend::loadHistory()` ignored `QJsonParseError`, so truncated/corrupt `local_files_history.json` loaded as an empty map; the next routine `savePosition()`/`clearPosition()` truncated the live file down to one entry, permanently destroying every stored resume offset with no warning.
+ - Fix: every load outcome is cached, parse failures quarantine the raw bytes to `local_files_history.json.corrupt` and refuse all subsequent writes; empty and wrong-type JSON stay benign/normalizable. Valid writes use `QSaveFile` with checked write/flush/file-fsync/commit/dir-fsync, so an interrupted write leaves the original byte-identical.
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 74bde85..8cdb4eb 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -617,6 +617,89 @@ if(BUILD_TESTS)
+     set_tests_properties(mpvconf-atomic PROPERTIES TIMEOUT 300
+         ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+ 
++    # MPV-CONF-INCLUDE-SHADOW-01 two-sided gate. RED compiles sha256-pinned
++    # verbatim pre-fix MpvBasicOptions.cpp/.h; GREEN compiles the SHIPPED
++    # src/util sources with the same driver. Every managed key must show the
++    # include's shadowed token on RED and the setUiValue token on GREEN; the
++    # four controls must stay byte-identical on both arms. See
++    # src/tests/mpvconf-include-shadow/README.md.
++    find_package(Python3 REQUIRED COMPONENTS Interpreter)
++    set(MPCONF_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/mpvconf-include-shadow)
++    set(MPCONF_PRODUCT_DIR "${CMAKE_SOURCE_DIR}/src/util"
++        CACHE PATH "MpvBasicOptions.cpp/.h dir compiled into the GREEN arm (default: shipped sources)")
++
++    add_executable(mpvconf-include-shadow-guard-red
++        ${MPCONF_GUARD_DIR}/driver.cpp
++        ${MPCONF_GUARD_DIR}/red/MpvBasicOptions.cpp)
++    set_target_properties(mpvconf-include-shadow-guard-red PROPERTIES AUTOMOC OFF)
++    target_include_directories(mpvconf-include-shadow-guard-red PRIVATE
++        ${MPCONF_GUARD_DIR}/red)
++    target_link_libraries(mpvconf-include-shadow-guard-red PRIVATE Qt6::Core)
++
++    add_executable(mpvconf-include-shadow-guard-green
++        ${MPCONF_GUARD_DIR}/driver.cpp
++        ${MPCONF_PRODUCT_DIR}/MpvBasicOptions.cpp)
++    set_target_properties(mpvconf-include-shadow-guard-green PROPERTIES AUTOMOC OFF)
++    target_include_directories(mpvconf-include-shadow-guard-green PRIVATE
++        ${MPCONF_PRODUCT_DIR})
++    target_link_libraries(mpvconf-include-shadow-guard-green PRIVATE Qt6::Core)
++
++    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++        target_compile_options(mpvconf-include-shadow-guard-red PRIVATE -Wall -Wextra)
++        target_compile_options(mpvconf-include-shadow-guard-green PRIVATE -Wall -Wextra)
++    endif()
++
++    add_test(NAME mpvconf-include-shadow-guard
++        COMMAND ${Python3_EXECUTABLE}
++            ${MPCONF_GUARD_DIR}/run_mpvconf_include_shadow_guard.py
++            --red-driver $<TARGET_FILE:mpvconf-include-shadow-guard-red>
++            --green-driver $<TARGET_FILE:mpvconf-include-shadow-guard-green>
++            --red-cpp ${MPCONF_GUARD_DIR}/red/MpvBasicOptions.cpp
++            --red-header ${MPCONF_GUARD_DIR}/red/MpvBasicOptions.h
++            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/mpvconf-include-shadow-evidence)
++    set_tests_properties(mpvconf-include-shadow-guard PROPERTIES
++        TIMEOUT 120
++        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
++
++    # STATE-OVERSIZE-VALID-CLOBBER-01 two-sided gate. RED compiles sha256-pinned
++    # verbatim shipped JsonStateFile.h (02c01ba at a4bfc04), which classifies a
++    # >64 KiB state file as ParseError and quarantines + deletes it (clobbering
++    # a fully valid file). GREEN compiles the fixed header (fc13a26), where an
++    # oversize file is a ReadError left byte-for-byte untouched. The same driver
++    # runs the real jsonstate::load() against four fixtures; the valid fixtures
++    # are re-parsed by an independent parser and size-checked above the budget.
++    # See src/tests/jsonstate-oversize-valid-clobber/README.md.
++    set(JSONSTATE_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/jsonstate-oversize-valid-clobber)
++
++    add_executable(jsonstate-oversize-valid-clobber-red
++        ${JSONSTATE_GUARD_DIR}/driver.cpp)
++    set_target_properties(jsonstate-oversize-valid-clobber-red PROPERTIES AUTOMOC OFF)
++    target_include_directories(jsonstate-oversize-valid-clobber-red PRIVATE ${JSONSTATE_GUARD_DIR}/red)
++    target_link_libraries(jsonstate-oversize-valid-clobber-red PRIVATE Qt6::Core)
++
++    add_executable(jsonstate-oversize-valid-clobber-green
++        ${JSONSTATE_GUARD_DIR}/driver.cpp)
++    set_target_properties(jsonstate-oversize-valid-clobber-green PROPERTIES AUTOMOC OFF)
++    target_include_directories(jsonstate-oversize-valid-clobber-green PRIVATE ${JSONSTATE_GUARD_DIR}/green)
++    target_link_libraries(jsonstate-oversize-valid-clobber-green PRIVATE Qt6::Core)
++
++    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++        target_compile_options(jsonstate-oversize-valid-clobber-red PRIVATE -Wall -Wextra)
++        target_compile_options(jsonstate-oversize-valid-clobber-green PRIVATE -Wall -Wextra)
++    endif()
++
++    add_test(NAME jsonstate-oversize-valid-clobber
++        COMMAND ${Python3_EXECUTABLE}
++            ${JSONSTATE_GUARD_DIR}/run_jsonstate_oversize_valid_clobber.py
++            --red-driver $<TARGET_FILE:jsonstate-oversize-valid-clobber-red>
++            --green-driver $<TARGET_FILE:jsonstate-oversize-valid-clobber-green>
++            --red-header ${JSONSTATE_GUARD_DIR}/red/JsonStateFile.h
++            --green-header ${JSONSTATE_GUARD_DIR}/green/JsonStateFile.h
++            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/jsonstate-oversize-valid-clobber-evidence)
++    set_tests_properties(jsonstate-oversize-valid-clobber PROPERTIES
++        TIMEOUT 120
++        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
++
+     # Raw keyboard/remote taps must be visible in the TELEMETRY state log too.
+     # Uses the real InputManager event filter and AppCore log sink; no QML,
+     # network, audio hardware, or physical input device is driven.
+@@ -1111,6 +1194,7 @@ if(BUILD_VCHAN_TESTS)
+         src/modules/virtual_channels/tests/MediaServerSourceTest.cpp
+         src/modules/virtual_channels/tests/LocalLibraryTest.cpp
+         src/modules/virtual_channels/tests/VirtualChannelsBackendTest.cpp
++        src/modules/virtual_channels/tests/MoveChannelRollbackTest.cpp
+         src/modules/virtual_channels/tests/SubjectEngineTest.cpp
+         src/modules/virtual_channels/tests/CatalogTest.cpp
+         src/modules/virtual_channels/tests/TVDBAuthTest.cpp
+diff --git a/src/modules/virtual_channels/VirtualChannelsBackend.cpp b/src/modules/virtual_channels/VirtualChannelsBackend.cpp
+index 57503bf..79b3df9 100644
+--- a/src/modules/virtual_channels/VirtualChannelsBackend.cpp
++++ b/src/modules/virtual_channels/VirtualChannelsBackend.cpp
+@@ -4119,7 +4119,32 @@ bool VirtualChannelsBackend::move_channel(int number, int direction) {
+         });
+         QJsonArray reordered;
+         for (const QJsonObject &o : sorted) reordered.append(o);
+-        if (!writeChannels(reordered)) return false;
++        if (!writeChannels(reordered)) {
++            // The schedule-file swap above already became durable, but the
++            // channels.json index write just failed. A channel's number is its
++            // identity (schedule/<n>.json), so leaving the files where the swap
++            // put them would bind each channel to its neighbour's programming
++            // while the index still maps the old numbers. Walk the rename
++            // sequence back the other way to restore the original owners:
++            // after the swap A's file (if any) sits at nb and B's (if any) at
++            // na, so moving each back is the inverse of the three renames above
++            // and mirrors the :4092-:4099 rename rollback. Skip invalidateCache
++            // because the index never changed, so nothing observable is stale.
++            QFile::remove(tmp);
++            if (aHasFile && !QFile::rename(scheduleFilePath(nb), tmp)) return false;
++            if (bHasFile && !QFile::rename(scheduleFilePath(na), scheduleFilePath(nb))) {
++                if (aHasFile) QFile::rename(tmp, scheduleFilePath(nb));
++                return false;
++            }
++            if (aHasFile && !QFile::rename(tmp, scheduleFilePath(na))) {
++                if (bHasFile) QFile::rename(scheduleFilePath(nb), scheduleFilePath(na));
++                QFile::rename(tmp, scheduleFilePath(na));
++                return false;
++            }
++            qWarning("[VirtualChannels] move of channel %d rolled back: could not write channels.json",
++                     number);
++            return false;
++        }
+     }
+ 
+     invalidateCache(na);
+diff --git a/src/modules/virtual_channels/tests/main.cpp b/src/modules/virtual_channels/tests/main.cpp
+index e082293..8933dca 100644
+--- a/src/modules/virtual_channels/tests/main.cpp
++++ b/src/modules/virtual_channels/tests/main.cpp
+@@ -11,6 +11,7 @@ int runDurationProbeTests();
+ int runMediaServerSourceTests();
+ int runLocalLibraryTests();
+ int runVirtualChannelsBackendTests();
++int runMoveChannelRollbackTests();
+ int runSubjectEngineTests();
+ int runCatalogTests();
+ int runTVDBAuthTests();
+@@ -29,6 +30,7 @@ int main(int argc, char **argv) {
+     runMediaServerSourceTests();
+     runLocalLibraryTests();
+     runVirtualChannelsBackendTests();
++    runMoveChannelRollbackTests();
+     runSubjectEngineTests();
+     runCatalogTests();
+     runTVDBAuthTests();
+diff --git a/src/util/MpvBasicOptions.cpp b/src/util/MpvBasicOptions.cpp
+index 291d140..404cc33 100644
+--- a/src/util/MpvBasicOptions.cpp
++++ b/src/util/MpvBasicOptions.cpp
+@@ -378,7 +378,23 @@ bool setUiValue(const QString &mpvConfPath, const QString &key, const QString &u
+     if (target >= 0) {
+         QStringList edited = lines;
+         edited[target] = newLine;
++        // parseConf() applies the main file top-down and follows its
++        // includes, so a later include can re-assign this option and win.
++        // Mirror parseConf()'s include detection and re-assert the managed
++        // value after the last include; without one, keep the in-place edit.
++        bool shadowedByInclude = false;
++        for (int i = target + 1; i < edited.size(); ++i) {
++            if (edited.at(i).trimmed().startsWith(QStringLiteral("include"))) {
++                shadowedByInclude = true;
++                break;
++            }
++        }
+         content = edited.join(('\n')).toUtf8();
++        if (shadowedByInclude) {
++            if (!content.isEmpty() && !content.endsWith('\n'))
++                content += QByteArrayLiteral("\n");
++            content += (newLine + QStringLiteral("\n")).toUtf8();
++        }
+     } else {
+         if (!content.isEmpty() && !content.endsWith('\n'))
+             content += QByteArrayLiteral("\n");
