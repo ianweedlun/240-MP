@@ -176,6 +176,10 @@ QVariantMap parseObservation(const QJsonObject &props) {
 QNetworkRequest nwsRequest(const QUrl &url) {
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::UserAgentHeader, QString::fromLatin1(kNwsUserAgent));
+    // Same idle-reset budget as embyRequest()/jellyfin's request helper: a
+    // server that accepts the connection but never answers must not leave the
+    // weather view waiting for a terminal event forever.
+    req.setTransferTimeout(5000);
     return req;
 }
 
@@ -1079,10 +1083,10 @@ void WeatherBackend::fetchWeather() {
 
         m_utcOffset = root["utc_offset_seconds"].toInt();
 
-        const double windSpeed = cur["wind_speed_10m"].toDouble();
+        const double windSpeed = netNumber(cur, QLatin1String("wind_speed_10m"));
         // Visibility is always metres regardless of the unit parameters, so it
         // is the one field converted by hand.
-        const double visMetres  = cur["visibility"].toDouble();
+        const double visMetres  = netNumber(cur, QLatin1String("visibility"));
 
         // Only Open-Meteo knows whether the sun is up — a station reports sky
         // and weather, not daylight — so this is cached for the observation
@@ -1096,23 +1100,23 @@ void WeatherBackend::fetchWeather() {
         // mapping from the code has a single field to read.
         m["conditionCode"] = code;
         m["iconName"]      = iconForCode(code, m_isDay);
-        m["temperature"] = QString::number(qRound(cur["temperature_2m"].toDouble())) + QStringLiteral("°");
-        m["humidity"]    = QString::number(qRound(cur["relative_humidity_2m"].toDouble())) + QStringLiteral("%");
-        m["dewPoint"]    = QString::number(qRound(cur["dew_point_2m"].toDouble())) + QStringLiteral("°");
+        m["temperature"] = QString::number(netRound(cur, QLatin1String("temperature_2m"), -100.0, 100.0)) + QStringLiteral("°");
+        m["humidity"]    = QString::number(netRound(cur, QLatin1String("relative_humidity_2m"), 0.0, 100.0)) + QStringLiteral("%");
+        m["dewPoint"]    = QString::number(netRound(cur, QLatin1String("dew_point_2m"), -100.0, 100.0)) + QStringLiteral("°");
         m["pressure"]    = us
             ? QString::number(cur["pressure_msl"].toDouble() * 0.0295299830714, 'f', 2)
               + QStringLiteral(" INHG")
             : QString::number(cur["pressure_msl"].toDouble(), 'f', 1) + QStringLiteral(" MB");
         m["wind"] = QStringLiteral("%1 %2")
-                        .arg(cardinal(cur["wind_direction_10m"].toDouble()))
-                        .arg(qRound(windSpeed));
+                        .arg(cardinal(netNumber(cur, QLatin1String("wind_direction_10m"))))
+                        .arg(boundedRound(windSpeed, -200.0, 600.0));
         m["visibility"] = us
-            ? QString::number(qRound(visMetres / 1609.344)) + QStringLiteral(" MI.")
-            : QString::number(qRound(visMetres / 1000.0))   + QStringLiteral(" KM");
+            ? QString::number(boundedRound(visMetres / 1609.344, 0.0, 100.0)) + QStringLiteral(" MI.")
+            : QString::number(boundedRound(visMetres / 1000.0, 0.0, 200.0))   + QStringLiteral(" KM");
         if (cur.contains(QStringLiteral("uv_index"))) {
-            const double uv = cur["uv_index"].toDouble();
-            m["uvIndex"] = QString::number(qRound(uv)) + QStringLiteral(" ")
-                         + uvCategory(uv);
+            const int uv = netRound(cur, QLatin1String("uv_index"), 0.0, 20.0);
+            m["uvIndex"] = QString::number(uv) + QStringLiteral(" ")
+                         + uvCategory(netNumber(cur, QLatin1String("uv_index")));
         }
 
         m_current = m;
@@ -1157,6 +1161,13 @@ void WeatherBackend::resolveStationsFor(double lat, double lon,
     QNetworkReply *reply = m_nam->get(nwsRequest(url));
     connect(reply, &QNetworkReply::finished, this, [this, reply, lat, lon, done]() {
         reply->deleteLater();
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            qWarning("[Weather] NWS points request timed out for %.4f,%.4f: %s",
+                     lat, lon, qPrintable(reply->errorString()));
+            emit fetchError(reply->errorString());
+            done({});
+            return;
+        }
         if (reply->error() != QNetworkReply::NoError) {
             // Expected for anywhere the NWS doesn't cover — a 404 here is the
             // normal non-US path, not a problem worth warning about.
@@ -1171,8 +1182,15 @@ void WeatherBackend::resolveStationsFor(double lat, double lon,
         if (stationsUrl.isEmpty()) { done({}); return; }
 
         QNetworkReply *sr = m_nam->get(nwsRequest(QUrl(stationsUrl)));
-        connect(sr, &QNetworkReply::finished, this, [sr, lat, lon, done]() {
+        connect(sr, &QNetworkReply::finished, this, [this, sr, lat, lon, done]() {
             sr->deleteLater();
+            if (sr->error() == QNetworkReply::TimeoutError) {
+                qWarning("[Weather] station list request timed out for %.4f,%.4f: %s",
+                         lat, lon, qPrintable(sr->errorString()));
+                emit fetchError(sr->errorString());
+                done({});
+                return;
+            }
             if (sr->error() != QNetworkReply::NoError) {
                 qWarning("[Weather] station list failed: %s", qPrintable(sr->errorString()));
                 done({});
@@ -1226,6 +1244,14 @@ void WeatherBackend::fetchObservationChain(
             qInfo("[Weather] %s at %s — trying next station", why, qPrintable(station));
             fetchObservationChain(stations, index + 1, done);
         };
+
+        if (reply->error() == QNetworkReply::TimeoutError) {
+            qWarning("[Weather] observation at %s timed out: %s",
+                     qPrintable(station), qPrintable(reply->errorString()));
+            emit fetchError(reply->errorString());
+            next("observation timeout");
+            return;
+        }
 
         if (reply->error() != QNetworkReply::NoError) { next("observation failed"); return; }
 
@@ -1295,9 +1321,9 @@ void WeatherBackend::applyObservation() {
     // independently of the unit parameters sent to Open-Meteo.
     const auto toF   = [](double c)  { return c * 9.0 / 5.0 + 32.0; };
     const auto has   = [this](const char *k) { return m_obs.value(QLatin1String(k)).isValid(); };
-    const auto num   = [this](const char *k) { return m_obs.value(QLatin1String(k)).toDouble(); };
+    const auto num   = [this](const char *k) { return netNumber(m_obs, QLatin1String(k)); };
     const auto temp  = [&](double c) {
-        return QString::number(qRound(us ? toF(c) : c)) + QStringLiteral("°");
+        return QString::number(boundedRound(us ? toF(c) : c, -100.0, 150.0)) + QStringLiteral("°");
     };
 
     if (has("conditionCode")) {
@@ -1309,7 +1335,7 @@ void WeatherBackend::applyObservation() {
     if (has("temperature")) m_current["temperature"] = temp(num("temperature"));
     if (has("dewPoint"))    m_current["dewPoint"]    = temp(num("dewPoint"));
     if (has("humidity"))
-        m_current["humidity"] = QString::number(qRound(num("humidity"))) + QStringLiteral("%");
+        m_current["humidity"] = QString::number(boundedRound(num("humidity"), 0.0, 100.0)) + QStringLiteral("%");
     if (has("pressure")) {
         const double hPa = num("pressure") / 100.0;   // NWS reports pascals
         m_current["pressure"] = us
@@ -1322,13 +1348,13 @@ void WeatherBackend::applyObservation() {
         const double kmh = num("windSpeed");
         m_current["wind"] = QStringLiteral("%1 %2")
                                 .arg(cardinal(num("windDir")))
-                                .arg(qRound(us ? kmh / 1.609344 : kmh));
+                                .arg(boundedRound(us ? kmh / 1.609344 : kmh, -200.0, 600.0));
     }
     if (has("visibility")) {
         const double m = num("visibility");
         m_current["visibility"] = us
-            ? QString::number(qRound(m / 1609.344)) + QStringLiteral(" MI.")
-            : QString::number(qRound(m / 1000.0))   + QStringLiteral(" KM");
+            ? QString::number(boundedRound(m / 1609.344, 0.0, 100.0)) + QStringLiteral(" MI.")
+            : QString::number(boundedRound(m / 1000.0, 0.0, 200.0))   + QStringLiteral(" KM");
     }
 }
 
@@ -1389,7 +1415,7 @@ void WeatherBackend::applyAirQuality() {
         return;
     }
     m_current[QStringLiteral("airQuality")] = us
-        ? QStringLiteral("%1 %2").arg(qRound(v)).arg(aqiCategoryUs(v))
+        ? QStringLiteral("%1 %2").arg(boundedRound(v, 0.0, 500.0)).arg(aqiCategoryUs(v))
         : QStringLiteral("%1 %2").arg(v, 0, 'f', 1).arg(aqiCategoryEu(v));
 }
 
@@ -1412,8 +1438,8 @@ void WeatherBackend::buildForecast(const QJsonObject &daily) {
         const int code = codes.at(i).toInt();
         day["condition"] = conditionShortForCode(code, true);
         day["iconName"]  = iconForCode(code, true);
-        day["lo"] = QString::number(qRound(mins.at(i).toDouble()));
-        day["hi"] = QString::number(qRound(maxs.at(i).toDouble()));
+        day["lo"] = QString::number(boundedRound(mins.at(i).toDouble(), -100.0, 100.0));
+        day["hi"] = QString::number(boundedRound(maxs.at(i).toDouble(), -100.0, 100.0));
 
         m_forecast.append(day);
     }
@@ -1619,7 +1645,7 @@ void WeatherBackend::fetchOthers() {
         for (int i = 0; i < entries.size() && i < m_otherPoints.size(); ++i) {
             const QJsonObject cur = entries.at(i).toObject()["current"].toObject();
             if (cur.isEmpty()) continue;
-            const double speed = cur["wind_speed_10m"].toDouble();
+            const double speed = netNumber(cur, QLatin1String("wind_speed_10m"));
             // Each city has its own daylight — Tokyo can be mid-morning while
             // the primary location is in the small hours. Kept for the station
             // overlay, which has no daylight of its own to report.
@@ -1628,15 +1654,15 @@ void WeatherBackend::fetchOthers() {
             m_otherIsDay.insert(i, isDay);
             rows.append(QVariantMap{
                 { "name", m_otherPoints.at(i).toMap()["name"] },
-                { "temp", QString::number(qRound(cur["temperature_2m"].toDouble())) },
+                { "temp", QString::number(netRound(cur, QLatin1String("temperature_2m"), -100.0, 100.0)) },
                 { "condition", conditionShortForCode(cur["weather_code"].toInt(), isDay) },
                 // The original showed CALM rather than a direction with no
                 // speed behind it.
-                { "wind", qRound(speed) == 0
+                { "wind", boundedRound(speed, -200.0, 600.0) == 0
                       ? QStringLiteral("CALM")
                       : QStringLiteral("%1 %2")
-                            .arg(cardinal(cur["wind_direction_10m"].toDouble()))
-                            .arg(qRound(speed)) },
+                            .arg(cardinal(netNumber(cur, QLatin1String("wind_direction_10m"))))
+                            .arg(boundedRound(speed, -200.0, 600.0)) },
             });
         }
         m_otherLocations = rows;
@@ -1721,17 +1747,17 @@ void WeatherBackend::applyOtherObservations() {
         r["condition"] = conditionShortForCode(obs["conditionCode"].toInt(),
                                                m_otherIsDay.value(i, true));
         if (obs["temperature"].isValid()) {
-            const double c = obs["temperature"].toDouble();
-            r["temp"] = QString::number(qRound(us ? c * 9.0 / 5.0 + 32.0 : c));
+            const double c = netNumber(obs, QLatin1String("temperature"));
+            r["temp"] = QString::number(boundedRound(us ? c * 9.0 / 5.0 + 32.0 : c, -100.0, 150.0));
         }
         if (obs["windDir"].isValid() && obs["windSpeed"].isValid()) {
-            const double kmh   = obs["windSpeed"].toDouble();
-            const int    speed = qRound(us ? kmh / 1.609344 : kmh);
+            const double kmh   = netNumber(obs, QLatin1String("windSpeed"));
+            const int    speed = boundedRound(us ? kmh / 1.609344 : kmh, -200.0, 600.0);
             // The original showed CALM rather than a direction with no speed
             // behind it.
             r["wind"] = speed == 0
                 ? QStringLiteral("CALM")
-                : QStringLiteral("%1 %2").arg(cardinal(obs["windDir"].toDouble())).arg(speed);
+                : QStringLiteral("%1 %2").arg(cardinal(netNumber(obs, QLatin1String("windDir")))).arg(speed);
         }
         m_otherLocations[row] = r;
     }

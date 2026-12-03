@@ -2,11 +2,14 @@
 
 // Live HLS master-playlist shaping (#128). YouTube live events expose only
 // HLS renditions (video-only variants plus separate audio groups); the
-// progressive pair picker must never serve them — a live "pair" launched mpv
-// into "Failed to recognize file format" on the owner's CRT. This pure helper
-// rewrites a master playlist down to variants at or below the resolution cap
-// so mpv's ffmpeg demuxer plays ONE HLS stream with internal A/V sync,
-// instead of the app juggling two independent live playlists that can drift.
+// Media playlists are video-only itags plus separate audio groups; this pure
+// helper rewrites a master playlist down to a SINGLE presentation — the best
+// variant at or below the resolution cap plus its bound audio rendition — so
+// mpv's ffmpeg demuxer plays one HLS stream with internal A/V sync. Emitting
+// every sub-cap variant made ffmpeg serially probe a segment from each at
+// startup (the measured ~20 s load on the Pi) and keep re-fetching all their
+// live playlists, so each 2 s DVR segment took ~3.7 s and the buffer drained;
+// one variant starts in ~4 s with A/V intact.
 //
 // Scope: the tags YouTube masters actually carry (#EXTM3U, #EXT-X-VERSION,
 // #EXT-X-MEDIA audio renditions, #EXT-X-STREAM-INF + URI). Unknown tags are
@@ -80,12 +83,27 @@ inline QString absolutize(const QString &uri, const QUrl &base)
     return base.resolved(QUrl(uri)).toString();
 }
 
+// The shaped playlist is handed to mpv with --ytdl=no, so a URI with any other
+// scheme would be opened as a local file or a non-network resource. QUrl::resolved()
+// leaves absolute URIs untouched, so check the scheme after resolving.
+inline bool isHttpUrl(const QString &resolvedString)
+{
+    const QString scheme = QUrl(resolvedString).scheme().toLower();
+    return scheme == QLatin1String("http") || scheme == QLatin1String("https");
+}
+
 // Returns the rewritten master playlist, or an empty string when the input is
-// not a usable master (no #EXTM3U header, no variant, invalid cap). When no
-// variant fits the cap the lowest known resolution still wins — a live event
-// must play rather than fail; variants without RESOLUTION fall back to the
-// lowest BANDWIDTH. Audio renditions are kept only when a kept variant
-// references their GROUP-ID. URIs are absolutized against baseUrl.
+// not a usable master (no #EXTM3U header, no variant, invalid cap). The output
+// is a single-presentation master: it keeps ONLY the best variant at or below
+// the cap and the audio rendition its AUDIO group references — the minimum an
+// HLS client needs for synchronized A/V. Emitting multiple variants made
+// ffmpeg probe a segment from every one at startup (the measured ~20 s load)
+// and re-fetch all their live playlists each cycle (the underrun cadence). On
+// a fixed-resolution display there is no adaptive benefit, so a single variant
+// plays immediately with A/V intact. When no variant fits the cap the lowest
+// known resolution still wins — a live event must play rather than fail;
+// variants without RESOLUTION fall back to the lowest BANDWIDTH. URIs are
+// absolutized against baseUrl.
 inline QString filterMaster(const QString &master, const QUrl &baseUrl, int maxHeight)
 {
     if (maxHeight <= 0 || !baseUrl.isValid())
@@ -130,6 +148,10 @@ inline QString filterMaster(const QString &master, const QUrl &baseUrl, int maxH
                     r.groupId = attrValue(attrs, QStringLiteral("GROUP-ID"));
                     r.tagLine = line;
                     r.uri = attrValue(attrs, QStringLiteral("URI"));
+                    // A non-http(s) rendition would be rewritten into the playlist
+                    // verbatim; drop it instead of letting mpv open it locally.
+                    if (!r.uri.isEmpty() && !isHttpUrl(absolutize(r.uri, baseUrl)))
+                        continue;
                     renditions.append(r);
                 }
             }
@@ -138,7 +160,10 @@ inline QString filterMaster(const QString &master, const QUrl &baseUrl, int maxH
         // Non-comment line: the URI of a pending STREAM-INF.
         if (pendingInf) {
             pending.uri = line;
-            variants.append(pending);
+            // Filter before selection so a rejected URI can never become the
+            // lowest-known-resolution/bandwidth fallback and reach the output.
+            if (isHttpUrl(absolutize(pending.uri, baseUrl)))
+                variants.append(pending);
             pendingInf = false;
         }
     }
@@ -146,39 +171,43 @@ inline QString filterMaster(const QString &master, const QUrl &baseUrl, int maxH
     if (!sawHeader || variants.isEmpty())
         return QString();
 
-    // Eligible: known height at or below the cap.
-    QVector<const Variant *> kept;
-    for (const Variant &v : variants)
-        if (v.height > 0 && v.height <= maxHeight)
-            kept.append(&v);
-
-    if (kept.isEmpty()) {
-        // Fallback 1: lowest known resolution regardless of cap.
-        const Variant *best = nullptr;
-        for (const Variant &v : variants) {
-            if (v.height <= 0)
-                continue;
-            if (!best || v.height < best->height)
-                best = &v;
-        }
-        // Fallback 2: no RESOLUTION anywhere — lowest BANDWIDTH.
-        if (!best) {
-            for (const Variant &v : variants) {
-                if (v.bandwidth <= 0)
-                    continue;
-                if (!best || v.bandwidth < best->bandwidth)
-                    best = &v;
-            }
-        }
-        if (!best)
-            return QString();
-        kept.append(best);
+    // Single-presentation master: emit exactly ONE variant. Live YouTube HLS
+    // keeps video (its own itag) and audio (a separate EXT-X-MEDIA playlist)
+    // apart, so the minimum faithful A/V presentation is one video variant
+    // plus its bound audio group. Emitting every sub-cap variant gave ffmpeg's
+    // HLS demuxer an ABR buffet: it serially fetched a segment from EACH kept
+    // variant at startup (~20 s to first frame on the Pi) and re-opened all
+    // their media playlists every refresh cycle, so each 2 s DVR segment took
+    // ~3.7 s and the buffer drained. A fixed-resolution display has no ABR
+    // value; collapsing to one variant cuts startup to ~4 s with A/V intact.
+    const Variant *chosen = nullptr;
+    for (const Variant &v : variants) {
+        if (v.height <= 0 || v.height > maxHeight)
+            continue;
+        if (!chosen || v.height > chosen->height
+            || (v.height == chosen->height && v.bandwidth > chosen->bandwidth))
+            chosen = &v;
     }
+    if (!chosen) {
+        // Fallback: lowest known resolution regardless of cap, else the lowest
+        // BANDWIDTH when no variant carries RESOLUTION — a live event must play
+        // rather than fail when every variant exceeds the cap.
+        const Variant *byRes = nullptr, *byBw = nullptr;
+        for (const Variant &v : variants) {
+            if (v.height > 0 && (!byRes || v.height < byRes->height))
+                byRes = &v;
+            if (v.bandwidth > 0 && (!byBw || v.bandwidth < byBw->bandwidth))
+                byBw = &v;
+        }
+        chosen = byRes ? byRes : byBw;
+        if (!chosen)
+            return QString();
+    }
+    QVector<const Variant *> kept{chosen};
 
     QSet<QString> usedGroups;
-    for (const Variant *v : kept)
-        if (!v->audioGroup.isEmpty())
-            usedGroups.insert(v->audioGroup);
+    if (!chosen->audioGroup.isEmpty())
+        usedGroups.insert(chosen->audioGroup);
 
     QString out = QStringLiteral("#EXTM3U\n");
     if (!versionLine.isEmpty())

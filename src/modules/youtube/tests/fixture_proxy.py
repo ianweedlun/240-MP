@@ -25,6 +25,7 @@ asserts against the request rows; response rows carry reply timing evidence.
 """
 import argparse
 import json
+import re
 import socketserver
 import ssl
 import threading
@@ -147,6 +148,20 @@ def player_body(mode="vod"):
     }
 
 
+def player_video_id(path, body):
+    """videoId carried by a Player POST body ("" for every other request).
+
+    The queue-order assertions in run_resolve_busy_case.py read this field:
+    the resolver serves one key at a time, so WHICH video each Player request
+    belongs to is the evidence that a user play jumped the warm queue.
+    Bounded to the head of the body — a Player body is ~1-2 KB.
+    """
+    if not path.startswith("/youtubei/v1/player") or not body:
+        return ""
+    m = re.search(rb'"videoId"\s*:\s*"([A-Za-z0-9_-]{1,64})"', body[:65536])
+    return m.group(1).decode() if m else ""
+
+
 def recv_head(conn):
     data = b""
     while b"\r\n\r\n" not in data:
@@ -205,7 +220,8 @@ class Handler(socketserver.BaseRequestHandler):
                     break
                 body += chunk
             log({"event": "request", "host": host, "method": method, "path": path,
-                 "bytes": length, "visitor": headers.get("x-goog-visitor-id", "")})
+                 "bytes": length, "visitor": headers.get("x-goog-visitor-id", ""),
+                 "video": player_video_id(path, body)})
             if host == "sponsor.ajay.app":
                 response(conn, 200, [], host, path)
             elif host == "www.youtube.com" and path == "/" and method == "GET":

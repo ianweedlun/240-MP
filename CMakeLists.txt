@@ -107,6 +107,7 @@ add_executable(240mp
     src/modules/retroarch/RetroArchBackend.cpp
     src/modules/retroarch/RecentGamesStore.cpp
     src/modules/virtual_channels/VirtualChannelsBackend.cpp
+    src/modules/virtual_channels/TopUpScanRunner.cpp
     src/modules/virtual_channels/ChannelSchedule.cpp
     src/modules/virtual_channels/ChannelTuner.cpp
     src/modules/virtual_channels/TrackChoice.cpp
@@ -366,6 +367,19 @@ if(BUILD_TESTS)
     enable_testing()
     add_test(NAME retroarch-backend COMMAND retroarch-tests)
 
+    # LOCAL-FILES-HISTORY-CLOBBER-01: corrupt resume history must be
+    # quarantined and write-protected, valid writes must be atomic. QtCore only.
+    add_executable(local-files-history-tests
+        src/modules/local_files/tests/LocalFilesHistoryTest.cpp
+        src/modules/local_files/LocalFilesBackend.cpp
+        src/util/ConfigFile.cpp)
+    set_target_properties(local-files-history-tests PROPERTIES AUTOMOC ON)
+    target_link_libraries(local-files-history-tests PRIVATE Qt6::Core Qt6::Test)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(local-files-history-tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME local-files-history COMMAND local-files-history-tests)
+
     # RETRO-THUMB-CACHE: pure mtime+size manifest cache (hit/invalidate/bounds/
     # tie-break/timing gates). QtCore only — no backend, no QML, no display.
     add_executable(thumbnail-manifest-cache-tests
@@ -579,6 +593,50 @@ if(BUILD_TESTS)
     set_tests_properties(mpvconf-atomic PROPERTIES TIMEOUT 300
         ENVIRONMENT QT_QPA_PLATFORM=offscreen)
 
+    # MPV-CONF-INCLUDE-SHADOW-01 two-sided gate. RED compiles sha256-pinned
+    # verbatim pre-fix MpvBasicOptions.cpp/.h; GREEN compiles the SHIPPED
+    # src/util sources with the same driver. Every managed key must show the
+    # include's shadowed token on RED and the setUiValue token on GREEN; the
+    # four controls must stay byte-identical on both arms. See
+    # src/tests/mpvconf-include-shadow/README.md.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(MPCONF_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/mpvconf-include-shadow)
+    set(MPCONF_PRODUCT_DIR "${CMAKE_SOURCE_DIR}/src/util"
+        CACHE PATH "MpvBasicOptions.cpp/.h dir compiled into the GREEN arm (default: shipped sources)")
+
+    add_executable(mpvconf-include-shadow-guard-red
+        ${MPCONF_GUARD_DIR}/driver.cpp
+        ${MPCONF_GUARD_DIR}/red/MpvBasicOptions.cpp)
+    set_target_properties(mpvconf-include-shadow-guard-red PROPERTIES AUTOMOC OFF)
+    target_include_directories(mpvconf-include-shadow-guard-red PRIVATE
+        ${MPCONF_GUARD_DIR}/red)
+    target_link_libraries(mpvconf-include-shadow-guard-red PRIVATE Qt6::Core)
+
+    add_executable(mpvconf-include-shadow-guard-green
+        ${MPCONF_GUARD_DIR}/driver.cpp
+        ${MPCONF_PRODUCT_DIR}/MpvBasicOptions.cpp)
+    set_target_properties(mpvconf-include-shadow-guard-green PROPERTIES AUTOMOC OFF)
+    target_include_directories(mpvconf-include-shadow-guard-green PRIVATE
+        ${MPCONF_PRODUCT_DIR})
+    target_link_libraries(mpvconf-include-shadow-guard-green PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(mpvconf-include-shadow-guard-red PRIVATE -Wall -Wextra)
+        target_compile_options(mpvconf-include-shadow-guard-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME mpvconf-include-shadow-guard
+        COMMAND ${Python3_EXECUTABLE}
+            ${MPCONF_GUARD_DIR}/run_mpvconf_include_shadow_guard.py
+            --red-driver $<TARGET_FILE:mpvconf-include-shadow-guard-red>
+            --green-driver $<TARGET_FILE:mpvconf-include-shadow-guard-green>
+            --red-cpp ${MPCONF_GUARD_DIR}/red/MpvBasicOptions.cpp
+            --red-header ${MPCONF_GUARD_DIR}/red/MpvBasicOptions.h
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/mpvconf-include-shadow-evidence)
+    set_tests_properties(mpvconf-include-shadow-guard PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Raw keyboard/remote taps must be visible in the TELEMETRY state log too.
     # Uses the real InputManager event filter and AppCore log sink; no QML,
     # network, audio hardware, or physical input device is driven.
@@ -609,6 +667,46 @@ if(BUILD_TESTS)
         target_compile_options(input-manager-telemetry-tests PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME input-manager-telemetry COMMAND input-manager-telemetry-tests)
+
+    # End-to-end keypad-Enter gate: drives the real YouTube module router, the
+    # Subscriptions list and the Player views offscreen over stub backends, and
+    # feeds a real Qt::Key_Enter through the real InputManager event filter
+    # while the list warm chain is still in flight. Pre-fix InputManager leaves
+    # the router's Loader on Subscriptions.qml and writes no `yt-play` row
+    # (RED); with the Enter->Return normalization the Player loads exactly once
+    # (GREEN). APP_TELEMETRY plus a per-test 240MP_STATE_LOG keeps the real
+    # note_state log readable without colliding with other tests.
+    add_executable(youtube-enter-select-smoke
+        src/input/InputManager.cpp
+        src/AppCore.cpp
+        src/audio/VolumeManager.cpp
+        src/audio/NoopVolumeMixer.cpp
+        src/audio/PipeWireVolumeMixer.cpp
+        src/audio/ALSAVolumeMixer.cpp
+        src/audio/MixerProcessRunner.cpp
+        src/audio/VolumeMixerFactory.cpp
+        src/util/DisplayHandoff.cpp
+        src/util/MpvBasicOptions.cpp
+        src/util/ConfigFile.cpp
+        src/tests/youtube-enter-select-smoke-test.cpp)
+    set_target_properties(youtube-enter-select-smoke PROPERTIES AUTOMOC ON)
+    target_compile_definitions(youtube-enter-select-smoke PRIVATE
+        APP_TELEMETRY MP240_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(youtube-enter-select-smoke PRIVATE src)
+    target_link_libraries(youtube-enter-select-smoke PRIVATE
+        Qt6::Core Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Network Qt6::Test SDL2::SDL2
+        $<$<NOT:$<BOOL:${APPLE}>>:${Libdrm_LIBRARIES}>)
+    if(NOT APPLE)
+        target_include_directories(youtube-enter-select-smoke PRIVATE ${Libdrm_INCLUDE_DIRS})
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(youtube-enter-select-smoke PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME youtube-enter-select-smoke COMMAND youtube-enter-select-smoke)
+    # RUN_SERIAL: the real InputManager opens the shared /tmp/240mp_key.in
+    # debug channel, so this must never overlap another InputManager test.
+    set_tests_properties(youtube-enter-select-smoke PROPERTIES
+        RUN_SERIAL TRUE TIMEOUT 120)
 
     # IdleTracker blocking flags (IDLE-02): gameActive must freeze the idle
     # count exactly like mpvActive/scriptActive, and the game-end reset pairing
@@ -865,6 +963,130 @@ if(BUILD_TESTS)
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     endforeach()
 
+    # JSONSTATE-READ-QUARANTINE-AMPLIFY-01 checked-in two-sided gate. The GREEN
+    # arm compiles the SHIPPED src/util/JsonStateFile.h; the RED arm compiles
+    # the three pre-fix functions verbatim from pin 7703a5e (sha-pinned
+    # red_extract.inc). The orchestrator requires RED to fail and GREEN to pass
+    # at 1/8/16/64 MiB plus six behavior controls on both arms, so this gate
+    # goes red if the bounded read/quarantine/recovery ever regresses. Fixtures
+    # are generated at runtime — no full-size file is checked in. Timing gate
+    # => RUN_SERIAL. See src/tests/README-jsonstate-read-quarantine.md.
+    add_executable(jsonstate-read-quarantine-probe
+        src/tests/jsonstate_read_quarantine/jsonstate_gate.cpp)
+    set_target_properties(jsonstate-read-quarantine-probe PROPERTIES AUTOMOC OFF)
+    target_include_directories(jsonstate-read-quarantine-probe PRIVATE
+        src
+        src/tests/jsonstate_read_quarantine)
+    target_link_libraries(jsonstate-read-quarantine-probe PRIVATE Qt6::Core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(jsonstate-read-quarantine-probe PRIVATE -Wall -Wextra)
+    endif()
+
+    # Separate sanitized binary for the RED-arm correctness spot-check. RSS is
+    # measured on the plain binary: ASan quarantine distorts peak RSS.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
+        add_executable(jsonstate-read-quarantine-asan-probe
+            src/tests/jsonstate_read_quarantine/jsonstate_gate.cpp)
+        set_target_properties(jsonstate-read-quarantine-asan-probe PROPERTIES AUTOMOC OFF)
+        target_include_directories(jsonstate-read-quarantine-asan-probe PRIVATE
+            src
+            src/tests/jsonstate_read_quarantine)
+        target_link_libraries(jsonstate-read-quarantine-asan-probe PRIVATE Qt6::Core)
+        target_compile_options(jsonstate-read-quarantine-asan-probe PRIVATE
+            -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(jsonstate-read-quarantine-asan-probe PRIVATE
+            -fsanitize=address,undefined)
+        set(JSONSTATE_GATE_ASAN $<TARGET_FILE:jsonstate-read-quarantine-asan-probe>)
+    else()
+        set(JSONSTATE_GATE_ASAN "-")
+    endif()
+
+    add_test(NAME jsonstate-read-quarantine
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/jsonstate_read_quarantine/driver.py
+            $<TARGET_FILE:jsonstate-read-quarantine-probe>
+            ${JSONSTATE_GATE_ASAN})
+    set_tests_properties(jsonstate-read-quarantine PROPERTIES
+        TIMEOUT 300
+        RUN_SERIAL TRUE
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    # VC-TOPUP-SCAN-STALL-01 two-sided CTest gate. One probe binary, two
+    # namespaces: RED is the sha256-pinned verbatim 7703a5e pair, GREEN is the
+    # real pair extracted from this tree at build time and linked against the
+    # real TopUpScanRunner seam. The extractor hard-fails on missing anchors or
+    # a changed RED hash; a configure without -DBUILD_TESTS=ON registers none
+    # of these tests.
+    set(VCTOPUP_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/vc_topup_gate")
+    set(VCTOPUP_GEN_FILES
+        "${VCTOPUP_GEN_DIR}/ChannelSchedule_enum_helpers.inc"
+        "${VCTOPUP_GEN_DIR}/ChannelSchedule_fromJson.inc"
+        "${VCTOPUP_GEN_DIR}/ChannelSchedule_load.inc"
+        "${VCTOPUP_GEN_DIR}/red_backend.inc"
+        "${VCTOPUP_GEN_DIR}/green_backend.inc"
+        "${VCTOPUP_GEN_DIR}/current_manifest.json")
+    add_custom_command(
+        OUTPUT ${VCTOPUP_GEN_FILES}
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/extract.py
+            --source-root ${CMAKE_CURRENT_SOURCE_DIR}
+            --out-dir ${VCTOPUP_GEN_DIR}
+        DEPENDS
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/extract.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/baseline/manifest.json
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/VirtualChannelsBackend.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/ChannelSchedule.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.h
+        COMMENT "Extracting VC-TOPUP RED baseline and GREEN working-tree bodies"
+        VERBATIM)
+
+    add_executable(vc-topup-gate-probe
+        src/tests/VcTopupGate.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
+        src/modules/virtual_channels/TopUpScanRunner.h
+        ${VCTOPUP_GEN_FILES})
+    set_target_properties(vc-topup-gate-probe PROPERTIES AUTOMOC ON)
+    target_include_directories(vc-topup-gate-probe PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels
+        ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(vc-topup-gate-probe PRIVATE Qt6::Core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        # Timing exponent must not be distorted by a sanitized build config.
+        target_compile_options(vc-topup-gate-probe PRIVATE
+            -Wall -Wextra -fno-sanitize=address,undefined)
+    endif()
+
+    add_executable(vc-topup-gate-asan
+        src/tests/VcTopupGate.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
+        src/modules/virtual_channels/TopUpScanRunner.h
+        ${VCTOPUP_GEN_FILES})
+    set_target_properties(vc-topup-gate-asan PROPERTIES AUTOMOC ON)
+    target_include_directories(vc-topup-gate-asan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels
+        ${CMAKE_CURRENT_BINARY_DIR})
+    target_link_libraries(vc-topup-gate-asan PRIVATE Qt6::Core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vc-topup-gate-asan PRIVATE
+            -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
+        target_link_options(vc-topup-gate-asan PRIVATE
+            -fsanitize=address,undefined)
+    endif()
+
+    foreach(vc_case negative controls cancellation anti-weakening sanitizers)
+        add_test(NAME vc-topup-${vc_case}
+            COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc_topup_gate/run_vc_topup_gate.py
+                --case ${vc_case}
+                --probe $<TARGET_FILE:vc-topup-gate-probe>
+                --asan-probe $<TARGET_FILE:vc-topup-gate-asan>
+                --work-dir ${CMAKE_CURRENT_BINARY_DIR}/vc-topup-run-${vc_case})
+        set_tests_properties(vc-topup-${vc_case} PROPERTIES
+            TIMEOUT 600
+            RUN_SERIAL TRUE
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    endforeach()
+
     # AMBIENT-GHOST-AUDIO-01 checked-in two-sided gate. Compiles the SHIPPED
     # AmbientModeBackend/MpvLocator/ConfigFile (no paraphrase) and loads the
     # actual ambient Player.qml offscreen with a compiled fake mpv on PATH.
@@ -946,6 +1168,63 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME plex-jwt-refresh-regression COMMAND plex-jwt-refresh-regression-tests)
     set_tests_properties(plex-jwt-refresh-regression PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+
+    # PLEX-JWT-EXP-CAST-UB-01: two-sided numeric-UB gate. RED compiles two
+    # sha256-pinned pre-fix blocks verbatim; GREEN differs only by guarded cast
+    # sites. Sanitized arms need explicit -fsanitize=float-cast-overflow:
+    # GCC 15.3's undefined bundle omits that handler. Linux/GCC only because the
+    # handler proof uses nm symbol counts. See src/tests/plex/README-plex-jwt-exp-cast.md.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    if(UNIX AND NOT APPLE)
+        set(PLEXJWTEXP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/tests/plex")
+        set(PLEXJWTEXP_GEN "${CMAKE_CURRENT_BINARY_DIR}/plex-jwt-exp-cast")
+        file(MAKE_DIRECTORY "${PLEXJWTEXP_GEN}")
+        add_custom_command(
+            OUTPUT ${PLEXJWTEXP_GEN}/driver_red.cpp
+                   ${PLEXJWTEXP_GEN}/driver_green.cpp
+            COMMAND ${Python3_EXECUTABLE}
+                ${PLEXJWTEXP_DIR}/generate_plex_jwt_exp_cast.py
+                --pins ${PLEXJWTEXP_DIR}/plex-jwt-exp-cast-pins.txt
+                --template ${PLEXJWTEXP_DIR}/PlexJwtExpCastDriver.cpp.tmpl
+                --out-dir ${PLEXJWTEXP_GEN}
+            DEPENDS ${PLEXJWTEXP_DIR}/plex-jwt-exp-cast-pins.txt
+                    ${PLEXJWTEXP_DIR}/PlexJwtExpCastDriver.cpp.tmpl
+                    ${PLEXJWTEXP_DIR}/generate_plex_jwt_exp_cast.py
+            COMMENT "Generating verbatim RED / guarded GREEN JWT exp probes"
+            VERBATIM)
+        foreach(exp_arm red-plain red-san green-san)
+            if(exp_arm MATCHES "^red")
+                set(exp_src ${PLEXJWTEXP_GEN}/driver_red.cpp)
+            else()
+                set(exp_src ${PLEXJWTEXP_GEN}/driver_green.cpp)
+            endif()
+            add_executable(plex-jwt-exp-cast-probe-${exp_arm} ${exp_src})
+            set_target_properties(plex-jwt-exp-cast-probe-${exp_arm} PROPERTIES
+                CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+            target_link_libraries(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE Qt6::Core)
+            if(exp_arm STREQUAL "red-san" OR exp_arm STREQUAL "green-san")
+                target_compile_options(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE
+                    -O0 -g -fno-omit-frame-pointer
+                    -fsanitize=float-cast-overflow,signed-integer-overflow)
+                target_link_options(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE
+                    -fsanitize=float-cast-overflow,signed-integer-overflow)
+            else()
+                target_compile_options(plex-jwt-exp-cast-probe-${exp_arm} PRIVATE -O0 -g)
+            endif()
+        endforeach()
+        add_test(NAME plex-jwt-exp-cast
+            COMMAND ${Python3_EXECUTABLE}
+                ${PLEXJWTEXP_DIR}/run_plex_jwt_exp_cast_case.py
+                --red-plain $<TARGET_FILE:plex-jwt-exp-cast-probe-red-plain>
+                --red-san $<TARGET_FILE:plex-jwt-exp-cast-probe-red-san>
+                --green-san $<TARGET_FILE:plex-jwt-exp-cast-probe-green-san>
+                --pins ${PLEXJWTEXP_DIR}/plex-jwt-exp-cast-pins.txt
+                --red-source ${PLEXJWTEXP_GEN}/driver_red.cpp
+                --evidence ${CMAKE_CURRENT_BINARY_DIR}/plex-jwt-exp-cast-evidence)
+        set_tests_properties(plex-jwt-exp-cast PROPERTIES
+            TIMEOUT 120 RUN_SERIAL TRUE
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
 
     # Consumer Control drain starvation regression: the shipped slot body is
     # lifted verbatim from src/input/InputManager.cpp at build time (see the
@@ -1060,6 +1339,88 @@ if(BUILD_CFG01_TESTS)
     endif()
 endif()
 
+# VC-PREVIEW-TUNE-URL-CROSSWALK-01: checked-in two-sided regression for a
+# cancelled preview reply being consumed as a tune. The GREEN entry drives the
+# real VirtualChannelsBackend through the production tagged signals emitted by
+# the fake backends. Point VCHAN_CROSSWALK_SOURCE_ROOT at the pinned pre-fix
+# tree to replay the RED discriminator (untagged replies) in a separate build.
+option(BUILD_TESTS "Build the unit test suite" OFF)
+if(BUILD_TESTS)
+    set(VCHAN_CROSSWALK_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
+        "Source root whose VirtualChannelsBackend.cpp/.h is compiled into the crosswalk regression")
+    set(_vcx "${VCHAN_CROSSWALK_SOURCE_ROOT}/src/modules/virtual_channels")
+    add_executable(vchan-crosswalk-tests
+        src/tests/VirtualChannelsCrosswalkTest.cpp
+        # AUTOMOC needs these listed explicitly: they declare QObjects with no
+        # same-named source. They stay in this tree in both arms; only the VC
+        # backend source is swapped by VCHAN_CROSSWALK_SOURCE_ROOT.
+        src/modules/virtual_channels/tests/FakeMediaServer.h
+        src/modules/virtual_channels/tests/FakePlexServer.h
+        src/modules/virtual_channels/tests/FakeJellyfinServer.h
+        ${_vcx}/VirtualChannelsBackend.cpp
+        ${_vcx}/ChannelSchedule.cpp
+        ${_vcx}/PathGuard.cpp
+        ${_vcx}/ChannelTuner.cpp
+        ${_vcx}/TrackChoice.cpp
+        ${_vcx}/ScheduleGenerator.cpp
+        ${_vcx}/DurationProbe.cpp
+        ${_vcx}/MediaServerSource.cpp
+        ${_vcx}/SubjectEngine.cpp
+        ${_vcx}/Catalog.cpp
+        ${_vcx}/TVDBAuth.cpp
+        ${_vcx}/TVDBNetworkResolver.cpp
+        ${_vcx}/LocalLibrary.cpp
+        ${_vcx}/LibraryDb.cpp
+        src/util/ConfigFile.cpp)
+    # VCB now hands the sweep scan to TopUpScanRunner. Keep the runner in this
+    # target even when VCHAN_CROSSWALK_SOURCE_ROOT points at the pre-fix backend
+    # (that arm has neither the file nor the call sites, so the object is inert).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.cpp")
+        target_sources(vchan-crosswalk-tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/virtual_channels/TopUpScanRunner.cpp")
+    endif()
+    set_target_properties(vchan-crosswalk-tests PROPERTIES
+        AUTOMOC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(vchan-crosswalk-tests PRIVATE
+        "${VCHAN_CROSSWALK_SOURCE_ROOT}/src/modules/virtual_channels"
+        src src/modules/virtual_channels src/modules/virtual_channels/tests)
+    target_link_libraries(vchan-crosswalk-tests PRIVATE Qt6::Core Qt6::Network Qt6::Test)
+    if(Qt6Sql_FOUND)
+        target_link_libraries(vchan-crosswalk-tests PRIVATE Qt6::Sql)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vchan-crosswalk-tests PRIVATE -Wall -Wextra)
+    endif()
+    enable_testing()
+    if ("${VCHAN_CROSSWALK_SOURCE_ROOT}" STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}")
+        set(_vcx_ctest_env "QT_QPA_PLATFORM=offscreen")
+        # Six controls are meaningful only on the fixed source: on the pinned
+        # snapshot the fast-preview/tune control hits the same crosswalk defect.
+        add_test(NAME vchan-crosswalk-controls COMMAND vchan-crosswalk-tests
+            controlPreviewAlone controlTuneAlone controlFastHealthy
+            controlEmptyUrlOffAir controlCancelNoop controlUrlTimerState)
+        set_tests_properties(vchan-crosswalk-controls PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env}" TIMEOUT 120)
+        add_test(NAME vchan-crosswalk-green COMMAND vchan-crosswalk-tests
+            discriminatorPlex discriminatorServer generationAdvance legacyNoTagFailClosed)
+        set_tests_properties(vchan-crosswalk-green PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env}" TIMEOUT 120)
+    else()
+        # The pinned snapshot has no tagged reply slot: drive the legacy
+        # signal in both RED cases. One asserts fixed behavior and FAILS BY
+        # DESIGN; the other asserts the exact known-bad discriminator.
+        set(_vcx_ctest_env "QT_QPA_PLATFORM=offscreen;VCHAN_CROSSWALK_DELIVERY=legacy")
+        add_test(NAME vchan-crosswalk-red COMMAND vchan-crosswalk-tests
+            discriminatorPlex discriminatorServer)
+        set_tests_properties(vchan-crosswalk-red PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env}" TIMEOUT 120)
+        add_test(NAME vchan-crosswalk-red-evidence COMMAND vchan-crosswalk-tests
+            discriminatorPlex discriminatorServer)
+        set_tests_properties(vchan-crosswalk-red-evidence PROPERTIES
+            ENVIRONMENT "${_vcx_ctest_env};VCHAN_CROSSWALK_EXPECT=red" TIMEOUT 120)
+    endif()
+endif()
+
 option(BUILD_VCHAN_TESTS "Build the virtual-channels scheduling tests" OFF)
 if(BUILD_VCHAN_TESTS)
     add_executable(vchan-tests
@@ -1096,6 +1457,7 @@ if(BUILD_VCHAN_TESTS)
         src/modules/virtual_channels/TVDBNetworkResolver.cpp
         src/modules/virtual_channels/LocalLibrary.cpp
         src/modules/virtual_channels/VirtualChannelsBackend.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
         src/util/ConfigFile.cpp
         src/modules/virtual_channels/LibraryDb.cpp
         src/modules/virtual_channels/tests/LibraryDbTest.cpp)
@@ -1362,6 +1724,59 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME emby-auth-state COMMAND emby-auth-state-tests)
 
+    # EMBY-SIGNIN-TIMEOUT-01 two-sided gate (t_f4d74ceb). RED compiles the
+    # sha256-pinned verbatim pre-fix request+handler slice at 7703a5e; GREEN
+    # compiles the same blocks extracted from the shipped EmbyBackend.cpp.
+    # Same driver, real QNetworkAccessManager, real loopback HTTP peer.
+    option(EMBY_GATE_GREEN_PRE
+        "Compile the Emby timeout gate GREEN arm from the pinned pre-fix fixture (control only)" OFF)
+    set(EMBY_GATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/emby/tests/emby_transfer_timeout_gate)
+    set(EMBY_GATE_PRODUCT ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/emby/EmbyBackend.cpp)
+    set(EMBY_GATE_GEN ${CMAKE_CURRENT_BINARY_DIR}/emby-transfer-timeout-gate/green)
+    file(MAKE_DIRECTORY ${EMBY_GATE_GEN})
+    add_custom_command(
+        OUTPUT ${EMBY_GATE_GEN}/emby_ops.h
+        COMMAND ${Python3_EXECUTABLE} ${EMBY_GATE_DIR}/extract_emby_ops.py
+                --source ${EMBY_GATE_PRODUCT} --out ${EMBY_GATE_GEN}/emby_ops.h
+        DEPENDS ${EMBY_GATE_DIR}/extract_emby_ops.py ${EMBY_GATE_PRODUCT}
+        COMMENT "Extract shipped Emby sign-in blocks for EMBY-SIGNIN-TIMEOUT-01 GREEN arm"
+        VERBATIM)
+    add_custom_target(emby_transfer_green_header DEPENDS ${EMBY_GATE_GEN}/emby_ops.h)
+
+    add_executable(emby-transfer-timeout-gate-red ${EMBY_GATE_DIR}/driver.cpp)
+    target_include_directories(emby-transfer-timeout-gate-red PRIVATE ${EMBY_GATE_DIR}/red)
+    target_link_libraries(emby-transfer-timeout-gate-red PRIVATE Qt6::Core Qt6::Network)
+    if(NOT MSVC)
+        target_compile_options(emby-transfer-timeout-gate-red PRIVATE -Wall -Wextra)
+    endif()
+
+    add_executable(emby-transfer-timeout-gate-green ${EMBY_GATE_DIR}/driver.cpp)
+    add_dependencies(emby-transfer-timeout-gate-green emby_transfer_green_header)
+    if(EMBY_GATE_GREEN_PRE)
+        # Control builds only: GREEN becomes the pinned pre-fix text, so the
+        # default 'fixed' expectation must fail and --expect defect must pass.
+        target_include_directories(emby-transfer-timeout-gate-green PRIVATE ${EMBY_GATE_DIR}/red)
+    else()
+        target_include_directories(emby-transfer-timeout-gate-green PRIVATE ${EMBY_GATE_GEN})
+    endif()
+    target_link_libraries(emby-transfer-timeout-gate-green PRIVATE Qt6::Core Qt6::Network)
+    if(NOT MSVC)
+        target_compile_options(emby-transfer-timeout-gate-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME emby-transfer-timeout-gate
+        COMMAND ${Python3_EXECUTABLE} ${EMBY_GATE_DIR}/run_gate.py
+            --red-driver $<TARGET_FILE:emby-transfer-timeout-gate-red>
+            --green-driver $<TARGET_FILE:emby-transfer-timeout-gate-green>
+            --red-fixture ${EMBY_GATE_DIR}/red/emby_ops.h
+            --green-source ${EMBY_GATE_GEN}/emby_ops.h
+            --product-source ${EMBY_GATE_PRODUCT}
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/emby-transfer-timeout-gate-evidence)
+    set_tests_properties(emby-transfer-timeout-gate PROPERTIES
+        TIMEOUT 300
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Two-sided regression for MEDIA-AUTH-CLOBBER-01. The legacy arm drives a
     # known-bad truncate-in-place/empty-parse fixture and proves the contract
     # checker sees the shipped clobber; the fixed arm drives the real backends
@@ -1402,6 +1817,51 @@ if(BUILD_TESTS)
         media-auth-clobber-legacy
         media-auth-clobber-fixed
         media-auth-clobber-controls
+        PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
+
+    # YT-HLS-SHAPED-WRITE-CLOBBER-01: checked-in two-sided regression for the
+    # unchecked shaped-master write. The legacy entry compiles the sha256-pinned
+    # pre-fix block and asserts it still clobbers under RLIMIT_FSIZE=16 (negative
+    # control). The fixed entry drives the REAL YouTubeBackend through a loopback
+    # HLS origin and asserts no path/cache/usable file plus live-hls-fail and
+    # LIVE_WAITING on every failure; controls pass on both arms. No WILL_FAIL.
+    # YT_HLS_SOURCE_ROOT lets the gate be replayed against a pinned pre-fix
+    # snapshot (git archive of 7703a5e) without editing the worktree's product
+    # source. Default is this checkout, so normal ctest exercises live code.
+    set(YT_HLS_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH
+        "Source root whose YouTubeBackend.cpp/YtInnertubeResolver.cpp are compiled into the HLS write regression")
+    add_executable(yt-hls-shaped-write-regression-tests
+        src/tests/yt-hls-shaped-write/YtHlsShapedWriteRegressionTest.cpp
+        "${YT_HLS_SOURCE_ROOT}/src/modules/youtube/YouTubeBackend.cpp"
+        "${YT_HLS_SOURCE_ROOT}/src/modules/youtube/YtInnertubeResolver.cpp")
+    set_target_properties(yt-hls-shaped-write-regression-tests PROPERTIES
+        AUTOMOC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(yt-hls-shaped-write-regression-tests PRIVATE
+        "${YT_HLS_SOURCE_ROOT}/src" src src/tests/yt-hls-shaped-write)
+    target_link_libraries(yt-hls-shaped-write-regression-tests PRIVATE
+        Qt6::Core Qt6::Network Qt6::Test innertube-qt)
+    if(NOT MSVC)
+        target_compile_options(yt-hls-shaped-write-regression-tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME yt-hls-shaped-write-legacy
+        COMMAND yt-hls-shaped-write-regression-tests
+            legacyShortWriteClobbersByDesign
+            legacyOpenFailDirectoryFailsClean
+            legacyValidationGuardsRejectEarly)
+    add_test(NAME yt-hls-shaped-write-fixed
+        COMMAND yt-hls-shaped-write-regression-tests
+            fixedShortWriteFailsClean
+            fixedOpenFailFailsClean
+            fixedHealthyServesCommittedPlaylist
+            fixedStaleReplacedServesFreshPlaylist
+            fixedValidationGuardsFailClean)
+    add_test(NAME yt-hls-shaped-write-controls
+        COMMAND yt-hls-shaped-write-regression-tests
+            controlsHealthyAndStalePassOnBothArms)
+    set_tests_properties(
+        yt-hls-shaped-write-legacy
+        yt-hls-shaped-write-fixed
+        yt-hls-shaped-write-controls
         PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 120)
 
     # NFC-PN532-ZEROLEN-FRAME-OOB-01: checked-in two-sided regression for a
@@ -1580,6 +2040,251 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME yt-hls-select COMMAND yt-hls-select-tests)
 
+    # YT-HLS-SHAPED-URI-SCHEME-01 two-sided gate (t_b2d37240). RED compiles a
+    # sha256-pinned verbatim pre-fix YtHlsSelect.h fixture; GREEN compiles the
+    # SHIPPED src/util/YtHlsSelect.h from the same driver and case table. Delete
+    # either guard path (AUDIO rendition or variant) and GREEN goes red. The
+    # include override exists only for two-sided control runs; the default is
+    # always the shipped product header. See
+    # src/tests/yt-hls-scheme-guard/README.md.
+    set(YTLS_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/yt-hls-scheme-guard)
+    set(YTLS_PRODUCT_INCLUDE "${CMAKE_SOURCE_DIR}/src/util"
+        CACHE PATH "YtHlsSelect.h include dir compiled into the GREEN arm (default: shipped header)")
+
+    add_executable(yt-hls-scheme-guard-red
+        ${YTLS_GUARD_DIR}/driver.cpp ${YTLS_GUARD_DIR}/cases.h)
+    set_target_properties(yt-hls-scheme-guard-red PROPERTIES AUTOMOC OFF)
+    target_include_directories(yt-hls-scheme-guard-red PRIVATE
+        ${YTLS_GUARD_DIR}/red ${YTLS_GUARD_DIR})
+    target_link_libraries(yt-hls-scheme-guard-red PRIVATE Qt6::Core)
+
+    add_executable(yt-hls-scheme-guard-green
+        ${YTLS_GUARD_DIR}/driver.cpp ${YTLS_GUARD_DIR}/cases.h)
+    set_target_properties(yt-hls-scheme-guard-green PROPERTIES AUTOMOC OFF)
+    target_include_directories(yt-hls-scheme-guard-green PRIVATE
+        ${YTLS_PRODUCT_INCLUDE} ${YTLS_GUARD_DIR})
+    target_link_libraries(yt-hls-scheme-guard-green PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(yt-hls-scheme-guard-red PRIVATE -Wall -Wextra)
+        target_compile_options(yt-hls-scheme-guard-green PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME yt-hls-scheme-guard
+        COMMAND ${Python3_EXECUTABLE}
+            ${YTLS_GUARD_DIR}/run_yt_hls_scheme_guard.py
+            --red-driver $<TARGET_FILE:yt-hls-scheme-guard-red>
+            --green-driver $<TARGET_FILE:yt-hls-scheme-guard-green>
+            --fixture ${YTLS_GUARD_DIR}/red/YtHlsSelect.h
+            --expected-fixture-sha256 cc23314dbb73b1d65f8b40265d3e75bb362a6b95417a87a70fd4d2b54e2d1178
+            --work-dir ${CMAKE_CURRENT_BINARY_DIR}/yt-hls-scheme-guard-evidence)
+    set_tests_properties(yt-hls-scheme-guard PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+    # VC-PLAN-TOTAL-OVERFLOW-01 two-sided gate. Links the SHIPPED vchan product
+    # objects (readPlans, DayPlan::totalMinutes, channel_plans) rather than a
+    # paraphrase: reverting either hardening hunk flips a check. DIRECT hands
+    # oversized blocks straight to DayPlan (accumulator); PERSISTED feeds an
+    # oversized channel.json through readPlans() and asserts the published
+    # plan["totalMinutes"] from a real channel_plans() call (read-time clamp).
+    # See src/tests/vc-plan-total-overflow-gate/README.md.
+    set(VCGATE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc-plan-total-overflow-gate)
+    set(VCGATE_PRODUCT_SOURCES
+        src/modules/virtual_channels/ChannelSchedule.cpp
+        src/modules/virtual_channels/PathGuard.cpp
+        src/modules/virtual_channels/ChannelTuner.cpp
+        src/modules/virtual_channels/TrackChoice.cpp
+        src/modules/virtual_channels/ScheduleGenerator.cpp
+        src/modules/virtual_channels/DurationProbe.cpp
+        src/modules/virtual_channels/MediaServerSource.cpp
+        src/modules/virtual_channels/SubjectEngine.cpp
+        src/modules/virtual_channels/Catalog.cpp
+        src/modules/virtual_channels/TVDBAuth.cpp
+        src/modules/virtual_channels/TVDBNetworkResolver.cpp
+        src/modules/virtual_channels/LocalLibrary.cpp
+        src/modules/virtual_channels/VirtualChannelsBackend.cpp
+        src/modules/virtual_channels/TopUpScanRunner.cpp
+        src/util/ConfigFile.cpp
+        src/modules/virtual_channels/LibraryDb.cpp)
+    add_executable(vc-plan-total-overflow-gate-tests
+        ${VCGATE_DIR}/driver.cpp ${VCGATE_PRODUCT_SOURCES})
+    set_target_properties(vc-plan-total-overflow-gate-tests PROPERTIES AUTOMOC ON)
+    target_include_directories(vc-plan-total-overflow-gate-tests PRIVATE
+        src src/modules/virtual_channels ${Libdrm_INCLUDE_DIRS})
+    target_link_libraries(vc-plan-total-overflow-gate-tests PRIVATE Qt6::Core Qt6::Network)
+    if(Qt6Sql_FOUND)
+        target_link_libraries(vc-plan-total-overflow-gate-tests PRIVATE Qt6::Sql)
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vc-plan-total-overflow-gate-tests PRIVATE -Wall -Wextra)
+    endif()
+    if(NOT APPLE)
+        target_link_libraries(vc-plan-total-overflow-gate-tests PRIVATE ${Libdrm_LIBRARIES})
+    endif()
+    add_test(NAME vc-plan-total-overflow-gate COMMAND vc-plan-total-overflow-gate-tests)
+    set_tests_properties(vc-plan-total-overflow-gate PROPERTIES TIMEOUT 120)
+
+    # VC-CHANNEL-SEED-CAST-UB-01 two-sided gate. GREEN links the SHIPPED
+    # virtual-channels objects and calls the extracted vchan::sanitizedSeed()
+    # seam; RED uses the sha256-pinned pre-fix cast from the pinned RC tip.
+    # Both compile the same cases.h, so every case is an identical assertion.
+    # Run with: ctest -R vc-channel-seed-cast-gate
+    # See src/tests/vc-channel-seed-cast-gate/README.md.
+    set(VCSEED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/vc-channel-seed-cast-gate)
+    set(VCSEED_EVIDENCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/vc-channel-seed-cast-gate-evidence)
+
+    add_executable(vc-channel-seed-cast-gate-green
+        ${VCSEED_DIR}/driver.cpp ${VCGATE_PRODUCT_SOURCES})
+    set_target_properties(vc-channel-seed-cast-gate-green PROPERTIES AUTOMOC ON)
+    target_compile_definitions(vc-channel-seed-cast-gate-green PRIVATE SEEDGATE_GREEN)
+    target_include_directories(vc-channel-seed-cast-gate-green PRIVATE
+        ${VCSEED_DIR} src src/modules/virtual_channels ${Libdrm_INCLUDE_DIRS})
+    target_link_libraries(vc-channel-seed-cast-gate-green PRIVATE Qt6::Core Qt6::Network)
+    if(Qt6Sql_FOUND)
+        target_link_libraries(vc-channel-seed-cast-gate-green PRIVATE Qt6::Sql)
+    endif()
+    if(NOT APPLE)
+        target_link_libraries(vc-channel-seed-cast-gate-green PRIVATE ${Libdrm_LIBRARIES})
+    endif()
+
+    add_executable(vc-channel-seed-cast-gate-red ${VCSEED_DIR}/driver.cpp)
+    set_target_properties(vc-channel-seed-cast-gate-red PROPERTIES AUTOMOC OFF)
+    target_include_directories(vc-channel-seed-cast-gate-red PRIVATE
+        ${VCSEED_DIR}/red ${VCSEED_DIR} src/modules/virtual_channels)
+    target_link_libraries(vc-channel-seed-cast-gate-red PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vc-channel-seed-cast-gate-green PRIVATE -Wall -Wextra)
+        target_compile_options(vc-channel-seed-cast-gate-red PRIVATE -Wall -Wextra)
+    endif()
+
+    add_test(NAME vc-channel-seed-cast-gate
+        COMMAND ${Python3_EXECUTABLE} ${VCSEED_DIR}/run_gate.py
+            --green $<TARGET_FILE:vc-channel-seed-cast-gate-green>
+            --red $<TARGET_FILE:vc-channel-seed-cast-gate-red>
+            --pin ${VCSEED_DIR}/red/gate_seed.h
+            --work-dir ${VCSEED_EVIDENCE_DIR})
+    set_tests_properties(vc-channel-seed-cast-gate PROPERTIES TIMEOUT 180)
+
+    # YT-RSS-FEED-UNBOUNDED-01 two-sided gate. RED compiles a sha256-pinned
+    # verbatim pre-fix parseRssFeed; GREEN compiles the helpers extracted at
+    # build time from the SHIPPED YouTubeBackend.cpp, so removing the entry cap
+    # turns this test red. YTRSS_SOURCE exists only for negative-control runs.
+    # See src/tests/yt-rss-bounded-gate/README.md.
+    set(YTRSS_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/yt-rss-bounded-gate)
+    set(YTRSS_SOURCE "${CMAKE_SOURCE_DIR}/src/modules/youtube/YouTubeBackend.cpp"
+        CACHE FILEPATH "Product source extracted into the yt-rss-bounded-gate GREEN arm")
+    set(YTRSS_EVIDENCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/yt-rss-bounded-gate-evidence)
+    set(YTRSS_PRODUCT_INC ${YTRSS_EVIDENCE_DIR}/rss_parse.inc)
+    set(YTRSS_PRODUCT_META ${YTRSS_EVIDENCE_DIR}/product_meta.json)
+
+    add_custom_command(
+        OUTPUT ${YTRSS_PRODUCT_INC} ${YTRSS_PRODUCT_META}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${YTRSS_EVIDENCE_DIR}
+        COMMAND ${Python3_EXECUTABLE} ${YTRSS_GUARD_DIR}/extract_rss_parse.py
+                --source ${YTRSS_SOURCE}
+                --out ${YTRSS_PRODUCT_INC}
+                --meta ${YTRSS_PRODUCT_META}
+        DEPENDS ${YTRSS_SOURCE} ${YTRSS_GUARD_DIR}/extract_rss_parse.py
+        COMMENT "Extracting current parseRssFeed for yt-rss-bounded-gate GREEN arm"
+        VERBATIM)
+    add_custom_target(ytrss-extract DEPENDS ${YTRSS_PRODUCT_INC} ${YTRSS_PRODUCT_META})
+
+    add_executable(yt-rss-bounded-gate-red ${YTRSS_GUARD_DIR}/driver.cpp)
+    set_target_properties(yt-rss-bounded-gate-red PROPERTIES AUTOMOC OFF CXX_STANDARD 17)
+    target_include_directories(yt-rss-bounded-gate-red PRIVATE
+        ${YTRSS_GUARD_DIR}/red ${YTRSS_GUARD_DIR})
+    target_link_libraries(yt-rss-bounded-gate-red PRIVATE Qt6::Core)
+
+    add_executable(yt-rss-bounded-gate-green ${YTRSS_GUARD_DIR}/driver.cpp)
+    add_dependencies(yt-rss-bounded-gate-green ytrss-extract)
+    set_target_properties(yt-rss-bounded-gate-green PROPERTIES AUTOMOC OFF CXX_STANDARD 17)
+    target_include_directories(yt-rss-bounded-gate-green PRIVATE
+        ${YTRSS_EVIDENCE_DIR} ${YTRSS_GUARD_DIR})
+    target_link_libraries(yt-rss-bounded-gate-green PRIVATE Qt6::Core)
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(yt-rss-bounded-gate-red PRIVATE
+            -Wall -Wextra -fno-sanitize=address,undefined)
+        target_compile_options(yt-rss-bounded-gate-green PRIVATE
+            -Wall -Wextra -fno-sanitize=address,undefined)
+    endif()
+
+    add_test(NAME yt-rss-bounded-gate
+        COMMAND ${Python3_EXECUTABLE} ${YTRSS_GUARD_DIR}/run_yt_rss_bounded_gate.py
+            --red-driver $<TARGET_FILE:yt-rss-bounded-gate-red>
+            --green-driver $<TARGET_FILE:yt-rss-bounded-gate-green>
+            --red-fixture ${YTRSS_GUARD_DIR}/red/rss_parse.inc
+            --product-meta ${YTRSS_PRODUCT_META}
+            --work-dir ${YTRSS_EVIDENCE_DIR}/run)
+    set_tests_properties(yt-rss-bounded-gate PROPERTIES
+        TIMEOUT 180
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+    # YT-NEGATIVE-CACHE-TTL-OVERFLOW-01 two-sided gate (t_425436b1). RED
+    # compiles a sha256-pinned verbatim pre-fix YtNegativeCache.h fixture
+    # (97a5c6cc...); GREEN compiles the SHIPPED src/util/YtNegativeCache.h from
+    # the same driver. Three build modes per arm:
+    #   plain (-O2)  -> behavioral contract on the real production path
+    #   ubsan        -> signed-add wrap + float-cast must abort on RED
+    #   asan         -> ASan+LeakSanitizer memory-cleanliness on every case
+    # The orchestrator (run_yt_negative_cache_poison_gate.py) asserts the
+    # two-sided matrix. Reverting the fix in the product header turns GREEN
+    # red; replacing the red fixture with fixed text fails the integrity check.
+    # See src/tests/yt-negative-cache-poison-gate/README.md.
+    set(YTNEG_GUARD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/tests/yt-negative-cache-poison-gate)
+    set(YTNEG_PRODUCT_INCLUDE "${CMAKE_SOURCE_DIR}/src/util"
+        CACHE PATH "YtNegativeCache.h include dir for the GREEN arm (default: shipped header)")
+
+    # arm_suffix = red|green; include_dir = pinned fixture | product header.
+    foreach(PAIR "red;${YTNEG_GUARD_DIR}/red" "green;${YTNEG_PRODUCT_INCLUDE}")
+        list(GET PAIR 0 arm)
+        list(GET PAIR 1 incdir)
+        set(_prefix "yt-negative-cache-poison-gate-${arm}")
+        add_executable(${_prefix}-plain ${YTNEG_GUARD_DIR}/driver.cpp)
+        set_target_properties(${_prefix}-plain PROPERTIES AUTOMOC OFF)
+        target_include_directories(${_prefix}-plain PRIVATE ${incdir})
+        target_link_libraries(${_prefix}-plain PRIVATE Qt6::Core)
+        target_compile_options(${_prefix}-plain PRIVATE -O2 -Wall -Wextra)
+
+        add_executable(${_prefix}-ubsan ${YTNEG_GUARD_DIR}/driver.cpp)
+        set_target_properties(${_prefix}-ubsan PROPERTIES AUTOMOC OFF)
+        target_include_directories(${_prefix}-ubsan PRIVATE ${incdir})
+        target_link_libraries(${_prefix}-ubsan PRIVATE Qt6::Core)
+        target_compile_options(${_prefix}-ubsan PRIVATE
+            -fsanitize=undefined -fsanitize=float-cast-overflow
+            -fno-sanitize-recover=all -fno-omit-frame-pointer -O1 -g)
+        target_link_options(${_prefix}-ubsan PRIVATE
+            -fsanitize=undefined -fsanitize=float-cast-overflow)
+
+        add_executable(${_prefix}-asan ${YTNEG_GUARD_DIR}/driver.cpp)
+        set_target_properties(${_prefix}-asan PROPERTIES AUTOMOC OFF)
+        target_include_directories(${_prefix}-asan PRIVATE ${incdir})
+        target_link_libraries(${_prefix}-asan PRIVATE Qt6::Core)
+        # ASan only (no explicit -fsanitize=leak): LSan is implied on Linux and
+        # -fsanitize=leak is rejected by Apple clang, mirroring the other gates.
+        target_compile_options(${_prefix}-asan PRIVATE
+            -fsanitize=address -fno-omit-frame-pointer -O1 -g)
+        target_link_options(${_prefix}-asan PRIVATE
+            -fsanitize=address)
+    endforeach()
+
+    add_test(NAME yt-negative-cache-poison-gate
+        COMMAND ${Python3_EXECUTABLE}
+            ${YTNEG_GUARD_DIR}/run_yt_negative_cache_poison_gate.py
+            --red-plain $<TARGET_FILE:yt-negative-cache-poison-gate-red-plain>
+            --green-plain $<TARGET_FILE:yt-negative-cache-poison-gate-green-plain>
+            --red-ubsan $<TARGET_FILE:yt-negative-cache-poison-gate-red-ubsan>
+            --green-ubsan $<TARGET_FILE:yt-negative-cache-poison-gate-green-ubsan>
+            --red-asan $<TARGET_FILE:yt-negative-cache-poison-gate-red-asan>
+            --green-asan $<TARGET_FILE:yt-negative-cache-poison-gate-green-asan>
+            --fixture ${YTNEG_GUARD_DIR}/red/YtNegativeCache.h
+            --expected-fixture-sha256 97a5c6cc272906ca6f4dce144bd20e4d8ac6f344b476752bb1819757bc0c6c03)
+    set_tests_properties(yt-negative-cache-poison-gate PROPERTIES
+        TIMEOUT 120
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # Subscription-union dedup (#128): videoId repeat + live double-post
     # collapse, with the far-apart same-title and missing-metadata safety arms.
     add_executable(yt-feed-dedup-tests
@@ -1648,6 +2353,36 @@ if(BUILD_TESTS)
             TIMEOUT 120
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     endforeach()
+
+    # List-warm-up / user-play race (issue #226): the single in-process resolver
+    # is occupied by the speculative warm pass, and a user play that lands in
+    # that window must queue and reach playback instead of surfacing a terminal
+    # RESOLVE_BUSY. Real YouTubeBackend + real resolver against the loopback
+    # fixture proxy (busy is a genuine in-flight request). A spent key must stay
+    # terminal with no resolve loop. See src/modules/youtube/tests/README.md.
+    #   ctest --test-dir build-test -R yt-resolve-busy --output-on-failure
+    add_executable(yt-resolve-busy-probe
+        src/modules/youtube/tests/YtResolveBusyProbe.cpp
+        src/modules/youtube/YouTubeBackend.cpp
+        src/modules/youtube/YtInnertubeResolver.cpp)
+    set_target_properties(yt-resolve-busy-probe PROPERTIES
+        AUTOMOC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(yt-resolve-busy-probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/innertube-qt/src
+        ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(yt-resolve-busy-probe PRIVATE
+        Qt6::Core Qt6::Network innertube-qt)
+    if(NOT MSVC)
+        target_compile_options(yt-resolve-busy-probe PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME yt-resolve-busy-defer
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/youtube/tests/run_resolve_busy_case.py
+            --probe $<TARGET_FILE:yt-resolve-busy-probe>
+            --fixture ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/youtube/tests/fixture_proxy.py)
+    set_tests_properties(yt-resolve-busy-defer PROPERTIES
+        TIMEOUT 180
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
     # MEM-02 visitorData size-cap regression (two-sided, loopback TLS fixture,
     # no live network): healthy controls (small page, real 450-char token,

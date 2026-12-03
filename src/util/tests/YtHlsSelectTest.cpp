@@ -8,8 +8,9 @@
 class YtHlsSelectTest : public QObject {
     Q_OBJECT
 private slots:
-    void cap480KeepsFourVariantsAndReferencedAudio();
-    void cap144PrunesUnreferencedAudioGroup();
+    void cap480EmitsSingleVariantWithBoundAudio();
+    void cap144KeepsOnlyItsVariantAudioGroup();
+    void highestResolutionWithinCapWins();
     void capBelowAllFallsBackToLowestKnown();
     void absoluteUrisPassThrough();
     void relativeUrisResolveAgainstMaster();
@@ -48,31 +49,53 @@ static int countOccurrences(const QString &hay, const QString &needle)
     return hay.count(needle);
 }
 
-void YtHlsSelectTest::cap480KeepsFourVariantsAndReferencedAudio()
+void YtHlsSelectTest::cap480EmitsSingleVariantWithBoundAudio()
 {
+    // Single-presentation master: exactly ONE STREAM-INF survives (the highest
+    // resolution at or below the cap = 480p), and only that variant's audio
+    // group (234) is emitted. The other three variants and audio group 233 are
+    // dropped so ffmpeg does not probe four media playlists at startup.
     const QString out = ythls::filterMaster(QString::fromLatin1(kMaster), kBase, 480);
     QVERIFY(!out.isEmpty());
     QVERIFY(out.startsWith(QStringLiteral("#EXTM3U\n")));
     QVERIFY(out.contains(QStringLiteral("#EXT-X-VERSION:3")));
-    for (const char *v : {"v144.m3u8", "v240.m3u8", "v360.m3u8", "v480.m3u8"})
-        QVERIFY2(out.contains(QString::fromLatin1(v)), v);
-    QVERIFY(!out.contains(QStringLiteral("v720.m3u8")));
-    QVERIFY(!out.contains(QStringLiteral("v1080.m3u8")));
-    // Both audio groups are referenced by kept variants.
+    QCOMPARE(countOccurrences(out, QStringLiteral("#EXT-X-STREAM-INF:")), 1);
+    QVERIFY(out.contains(QStringLiteral("v480.m3u8")));
+    // Just the bound audio group of the 480p variant; the other is pruned.
     QVERIFY(out.contains(QStringLiteral("audio_234.m3u8")));
-    QVERIFY(out.contains(QStringLiteral("audio_233.m3u8")));
-    // Exactly four STREAM-INF entries survive.
-    QCOMPARE(countOccurrences(out, QStringLiteral("#EXT-X-STREAM-INF:")), 4);
+    QVERIFY(!out.contains(QStringLiteral("audio_233.m3u8")));
+    // The sub-cap variants that used to fan the ABR probe are all gone.
+    for (const char *v : {"v144.m3u8", "v240.m3u8", "v360.m3u8", "v720.m3u8", "v1080.m3u8"})
+        QVERIFY2(!out.contains(QString::fromLatin1(v)), v);
 }
 
-void YtHlsSelectTest::cap144PrunesUnreferencedAudioGroup()
+void YtHlsSelectTest::cap144KeepsOnlyItsVariantAudioGroup()
 {
     const QString out = ythls::filterMaster(QString::fromLatin1(kMaster), kBase, 144);
+    QCOMPARE(countOccurrences(out, QStringLiteral("#EXT-X-STREAM-INF:")), 1);
     QVERIFY(out.contains(QStringLiteral("v144.m3u8")));
     QVERIFY(!out.contains(QStringLiteral("v240.m3u8")));
-    QVERIFY(out.contains(QStringLiteral("audio_233.m3u8")));   // aac_low referenced
+    QVERIFY(out.contains(QStringLiteral("audio_233.m3u8")));   // aac_low, the 144p group
     QVERIFY(!out.contains(QStringLiteral("audio_234.m3u8")));  // aac only on dropped variants
+}
+
+void YtHlsSelectTest::highestResolutionWithinCapWins()
+{
+    // Two variants share a resolution; the higher bandwidth must win so the pick
+    // is deterministic when the cap lands between the 240p variants.
+    const QString master = QStringLiteral(
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=426x240,AUDIO=\"a\";URI=\"v240_low.m3u8\"\n"
+        "v240_low.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=591000,RESOLUTION=426x240,AUDIO=\"b\"\n"
+        "v240_high.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360\n"
+        "v360.m3u8\n");
+    const QString out = ythls::filterMaster(master, kBase, 240);
     QCOMPARE(countOccurrences(out, QStringLiteral("#EXT-X-STREAM-INF:")), 1);
+    QVERIFY(out.contains(QStringLiteral("v240_high.m3u8")));
+    QVERIFY(!out.contains(QStringLiteral("v240_low.m3u8")));
+    QVERIFY(!out.contains(QStringLiteral("v360.m3u8")));
 }
 
 void YtHlsSelectTest::capBelowAllFallsBackToLowestKnown()
@@ -151,7 +174,7 @@ void YtHlsSelectTest::crlfInputParses()
     QString crlf = QString::fromLatin1(kMaster);
     crlf.replace(QStringLiteral("\n"), QStringLiteral("\r\n"));
     const QString out = ythls::filterMaster(crlf, kBase, 480);
-    QCOMPARE(countOccurrences(out, QStringLiteral("#EXT-X-STREAM-INF:")), 4);
+    QCOMPARE(countOccurrences(out, QStringLiteral("#EXT-X-STREAM-INF:")), 1);
     QVERIFY(out.contains(QStringLiteral("v480.m3u8")));
 }
 

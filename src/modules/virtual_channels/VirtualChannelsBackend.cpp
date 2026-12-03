@@ -19,6 +19,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QLocalSocket>
 #include <QMetaObject>
 #include <QProcess>
@@ -32,8 +33,29 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 using namespace vchan;
+
+namespace vchan {
+
+quint32 sanitizedSeed(const QJsonValue &value, quint32 fallback)
+{
+    if (!value.isDouble())
+        return fallback;
+
+    const double seed = value.toDouble();
+    if (!std::isfinite(seed) || seed < 0.0
+        || seed > static_cast<double>(std::numeric_limits<quint32>::max()))
+        return fallback;
+
+    // Fractional seeds keep the old truncate-to-integer behaviour. An in-range
+    // double converts without float-cast UB, and rejecting a channel's saved
+    // 3.9 would change its schedule instead of just making it safe.
+    return static_cast<quint32>(seed);
+}
+
+} // namespace vchan
 
 namespace {
 
@@ -152,6 +174,12 @@ VirtualChannelsBackend::VirtualChannelsBackend(const QString &appRoot,
                 connect(m_plex, SIGNAL(audioStreamSet(QString)), this, SLOT(onPlexAudioStreamSet(QString)));
             if (mo->indexOfSignal("transcodeStopped(QString)") >= 0)
                 connect(m_plex, SIGNAL(transcodeStopped(QString)), this, SLOT(onPlexTranscodeStopped(QString)));
+            // Tagged answers are the only ones that may drive channel state.
+            // The legacy connect above stays for QML consumers; its slot is
+            // fail-closed.
+            if (mo->indexOfSignal("streamUrlReadyTagged(QString,QString,int,qulonglong)") >= 0)
+                connect(m_plex, SIGNAL(streamUrlReadyTagged(QString,QString,int,qulonglong)),
+                        this,   SLOT(onPlexStreamUrlReadyTagged(QString,QString,int,qulonglong)));
         } else {
             qWarning("[VirtualChannels] Plex backend has no streamUrlReady signal — Plex slots will not play");
             m_plex = nullptr;
@@ -210,6 +238,9 @@ VirtualChannelsBackend::VirtualChannelsBackend(const QString &appRoot,
             connect(b, SIGNAL(streamUrlReady(QString)), this, SLOT(onServerStreamUrlReady(QString)));
         else
             qWarning("[VirtualChannels] a media server backend has no streamUrlReady — its slots will not play");
+        if (b->metaObject()->indexOfSignal("streamUrlReadyTagged(QString,int,qulonglong)") >= 0)
+            connect(b, SIGNAL(streamUrlReadyTagged(QString,int,qulonglong)),
+                    this, SLOT(onServerStreamUrlReadyTagged(QString,int,qulonglong)));
         if (b->metaObject()->indexOfSignal("itemLoaded(QVariant)") >= 0)
             connect(b, SIGNAL(itemLoaded(QVariant)), this, SLOT(onServerItemLoaded(QVariant)));
     }
@@ -241,6 +272,10 @@ VirtualChannelsBackend::VirtualChannelsBackend(const QString &appRoot,
         if (!m_presenceWalkActive) return;
         onPresenceReady(QString(), {}, {});
     });
+
+    m_topUpRunner = new vchan::TopUpScanRunner(this);
+    connect(m_topUpRunner, &vchan::TopUpScanRunner::sweepFinished,
+            this, &VirtualChannelsBackend::onSweepFinished);
 
     repairSpecialNumbers();
     QTimer::singleShot(kStartupSweepDelayMs, this, [this] { top_up_schedules(); });
@@ -326,33 +361,36 @@ QString VirtualChannelsBackend::scheduleFilePath(int channelNumber) const {
 // ---------------------------------------------------------------------------
 
 const ChannelSchedule &VirtualChannelsBackend::scheduleFor(int channelNumber) {
-    const QString  path = scheduleFilePath(channelNumber);
-    const QFileInfo fi(path);
-    const qint64 mtime = fi.exists() ? fi.lastModified().toMSecsSinceEpoch() : 0;
+    const QString path = scheduleFilePath(channelNumber);
+    const auto it = m_cache.constFind(channelNumber);
+    // Sentinel: a row with no entry must load even when the file is absent
+    // (mtime 0), exactly as the shipped find()==end() path did.
+    CacheView view;
+    view.mtimeMs = (it == m_cache.constEnd())
+                       ? std::numeric_limits<qint64>::min()
+                       : it->mtimeMs;
+    if (it != m_cache.constEnd()) {
+        view.horizonEnd = it->schedule.horizonEnd();
+        view.valid      = it->schedule.isValid();
+    }
 
-    auto it = m_cache.find(channelNumber);
-    if (it != m_cache.end() && it->mtimeMs == mtime)
-        return it->schedule;
+    const RowResult row = vchan::probeSchedule(path, view, nullptr, channelNumber);
+    emitScheduleWarning(channelNumber, row);
+    if (!row.loaded) return it->schedule;   // stat matched; keep the warm entry
 
     CachedSchedule entry;
-    entry.mtimeMs = mtime;
-    int dropped = 0;
-    entry.schedule = ChannelSchedule::load(path, &entry.error, &dropped);
-
-    if (!entry.schedule.isValid())
-        qWarning("[VirtualChannels] channel %d: %s", channelNumber, qPrintable(entry.error));
-    else if (dropped > 0)
-        qWarning("[VirtualChannels] channel %d: %d unusable slot(s) dropped", channelNumber, dropped);
-
-    it = m_cache.insert(channelNumber, entry);
-    return it->schedule;
+    entry.mtimeMs  = row.mtimeMs;
+    entry.error    = row.warning;
+    entry.schedule = row.schedule;
+    return m_cache.insert(channelNumber, entry)->schedule;
 }
 
 QVariantMap VirtualChannelsBackend::channelObject(int channelNumber) const {
-    QFile f(channelsFilePath());
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
-    for (const QJsonValue &v : root.value(QLatin1String("channels")).toArray()) {
+    // regenerate() calls this in the commit turn; keep the parse bounded so
+    // the fix does not reintroduce an unbounded GUI-thread whole-file read.
+    const QJsonArray channels =
+        vchan::readChannelsJson(channelsFilePath(), vchan::kDefaultMaxChannelsJsonBytes);
+    for (const QJsonValue &v : channels) {
         if (!v.isObject()) continue;
         const QJsonObject o = v.toObject();
         if (o.value(QLatin1String("number")).toInt(-1) == channelNumber)
@@ -670,10 +708,20 @@ bool VirtualChannelsBackend::askServerForStream(const Slot &s) {
     }
 
     const QString mediaSourceId = s.partKey.isEmpty() ? s.ref : s.partKey;
-    const bool ok = QMetaObject::invokeMethod(
-        b, "get_playback_url",
-        Q_ARG(QString, s.ref), Q_ARG(QString, mediaSourceId),
-        Q_ARG(int, audio), Q_ARG(int, subtitle), Q_ARG(bool, false));
+    bool ok = false;
+    if (b->metaObject()->indexOfMethod(
+            "get_playback_url(QString,QString,int,int,bool,int,qulonglong)") >= 0) {
+        ok = QMetaObject::invokeMethod(
+            b, "get_playback_url",
+            Q_ARG(QString, s.ref), Q_ARG(QString, mediaSourceId),
+            Q_ARG(int, audio), Q_ARG(int, subtitle), Q_ARG(bool, false),
+            Q_ARG(int, m_activeFlow), Q_ARG(quint64, m_activeGeneration));
+    } else {
+        ok = QMetaObject::invokeMethod(
+            b, "get_playback_url",
+            Q_ARG(QString, s.ref), Q_ARG(QString, mediaSourceId),
+            Q_ARG(int, audio), Q_ARG(int, subtitle), Q_ARG(bool, false));
+    }
     // The wait began with the detail, where one was asked for; it is not
     // started over for the stream.
     if (ok && !m_urlTimer->isActive()) m_urlTimer->start();
@@ -713,13 +761,21 @@ void VirtualChannelsBackend::onServerItemLoaded(const QVariant &detail) {
 }
 
 void VirtualChannelsBackend::onServerStreamUrlReady(const QString &url) {
+    Q_UNUSED(url);
+    // Fail-closed: QML-driven requests use the legacy answer, but only VC's
+    // own tagged requests may change channel preview/tune state.
+}
+
+void VirtualChannelsBackend::onServerStreamUrlReadyTagged(const QString &url,
+                                                          int flow, quint64 generation) {
+    if (flow != m_activeFlow || generation != m_activeGeneration) return;
     if (m_previewChannel >= 0) {
         QString token;
         if (QObject *b = serverBackend(m_serverPendingSrc)) {
             if (b->metaObject()->indexOfMethod("get_access_token()") >= 0)
                 QMetaObject::invokeMethod(b, "get_access_token", Q_RETURN_ARG(QString, token));
         }
-        deliverPreviewUrl(url, token);
+        deliverPreviewUrl(url, token, flow);
         return;
     }
     if (!m_urlPending)
@@ -857,6 +913,13 @@ bool VirtualChannelsBackend::askPlexForStream(const QString &ratingKey,
         return sendTranscodeRequest(ratingKey, partKey, sessionId, offsetMs);
     }
 
+    if (m_plex->metaObject()->indexOfMethod(
+            "build_stream_url(QString,QString,QString,int,qulonglong)") >= 0) {
+        return QMetaObject::invokeMethod(
+            m_plex, "build_stream_url",
+            Q_ARG(QString, ratingKey), Q_ARG(QString, partKey), Q_ARG(QString, sessionId),
+            Q_ARG(int, m_activeFlow), Q_ARG(quint64, m_activeGeneration));
+    }
     return QMetaObject::invokeMethod(
         m_plex, "build_stream_url",
         Q_ARG(QString, ratingKey), Q_ARG(QString, partKey), Q_ARG(QString, sessionId));
@@ -985,6 +1048,8 @@ void VirtualChannelsBackend::preview_stream(int channelNumber) {
     m_previewPosition = sched.offsetInto(idx, t);
     m_urlPending      = true;
     m_urlDescriptor   = QVariantMap{};
+    m_activeFlow      = int(StreamFlow::Preview);
+    m_activeGeneration = ++m_generationCounter;
 
     const bool asked = (s.src == SlotSource::Plex)
                        ? requestPlexUrl(s, m_previewPosition, /*transcodeAllowed*/ true)
@@ -1012,6 +1077,7 @@ void VirtualChannelsBackend::cancel_preview_stream() {
 }
 
 VirtualChannelsBackend::~VirtualChannelsBackend() {
+    bumpSweepGeneration();   // no callback into a backend that is going away
     stop_preview_video();
 }
 
@@ -1190,7 +1256,11 @@ void VirtualChannelsBackend::pollPreviewFrames() {
     }
 }
 
-bool VirtualChannelsBackend::deliverPreviewUrl(const QString &url, const QString &token) {
+bool VirtualChannelsBackend::deliverPreviewUrl(const QString &url, const QString &token,
+                                               int flow) {
+    // Defense in depth: a tune-tagged (or untagged) reply can never be
+    // mistaken for a preview, even if the slot guard is bypassed.
+    if (flow != int(StreamFlow::Preview)) return false;
     if (m_previewChannel < 0) return false;
     const int ch = m_previewChannel;
     const bool transcoded = (m_serverPendingSrc == SlotSource::Plex && !m_plexTranscodeSession.isEmpty())
@@ -1364,6 +1434,17 @@ bool VirtualChannelsBackend::sendTranscodeRequest(const QString &ratingKey,
                                                  qint64 offsetMs) {
     // Named on the request as well as set on the part: an image subtitle is
     // drawn from the part alone, a text one only when the request names it.
+    if (m_plex->metaObject()->indexOfMethod(
+            "request_transcode(QString,QString,QString,QString,QString,int,int,qulonglong)") >= 0) {
+        return QMetaObject::invokeMethod(
+            m_plex, "request_transcode",
+            Q_ARG(QString, ratingKey), Q_ARG(QString, partKey),
+            Q_ARG(QString, sessionId), Q_ARG(QString, m_preferredAudioId),
+            Q_ARG(QString, m_preferredSubtitleId.isEmpty() ? QStringLiteral("0")
+                                                           : m_preferredSubtitleId),
+            Q_ARG(int, int(qBound<qint64>(0LL, offsetMs, qint64(INT_MAX)))),
+            Q_ARG(int, m_activeFlow), Q_ARG(quint64, m_activeGeneration));
+    }
     return QMetaObject::invokeMethod(
         m_plex, "request_transcode",
         Q_ARG(QString, ratingKey), Q_ARG(QString, partKey),
@@ -1415,6 +1496,7 @@ void VirtualChannelsBackend::onPlexTranscodeStopped(const QString &sessionId) {
 QVariantMap VirtualChannelsBackend::tune(int channelNumber) {
     cancel_preview_stream();
     m_tunedChannel = channelNumber;
+    bumpSweepGeneration();   // an in-flight sweep must not regenerate this channel
     const ChannelSchedule &sched = scheduleFor(channelNumber);
     const qint64 t = nowMs();
     return buildPlayDescriptor(channelNumber, sched, t, decideTuneIn(sched, t));
@@ -1481,6 +1563,11 @@ QVariantMap VirtualChannelsBackend::buildPlayDescriptor(int channelNumber,
         }
 
         if (isServerSource(s.src)) {
+            // Every request that arms m_urlPending stamps a fresh generation.
+            // The previous request's late reply carries the old one and is
+            // rejected before it can touch m_urlPending or m_urlDescriptor.
+            m_activeFlow       = int(StreamFlow::Tune);
+            m_activeGeneration = ++m_generationCounter;
             if (s.src == SlotSource::Plex
                     ? requestPlexUrl(s, d.offsetMs, /*transcodeAllowed*/ true)
                     : requestServerUrl(s, /*chooseTracks*/ true)) {
@@ -1529,7 +1616,15 @@ QVariantMap VirtualChannelsBackend::buildPlayDescriptor(int channelNumber,
 }
 
 void VirtualChannelsBackend::onPlexStreamUrlReady(const QString &url, const QString &plexToken) {
-    if (deliverPreviewUrl(url, plexToken)) return;
+    Q_UNUSED(url); Q_UNUSED(plexToken);
+    // Fail-closed: only tagged replies may drive channel preview/tune state.
+}
+
+void VirtualChannelsBackend::onPlexStreamUrlReadyTagged(const QString &url,
+                                                        const QString &plexToken,
+                                                        int flow, quint64 generation) {
+    if (flow != m_activeFlow || generation != m_activeGeneration) return;
+    if (deliverPreviewUrl(url, plexToken, flow)) return;
     if (!m_urlPending)
         return;
     m_urlPending = false;
@@ -1562,6 +1657,7 @@ void VirtualChannelsBackend::onPlexStreamUrlReady(const QString &url, const QStr
 
 void VirtualChannelsBackend::release_tuner() {
     m_tunedChannel = -1;
+    bumpSweepGeneration();
     // The tracks belonged to what was airing, and nothing is now.
     m_audioStreams.clear();
     m_audioIndex = -1;
@@ -2227,7 +2323,8 @@ void VirtualChannelsBackend::regenerate(int channelNumber) {
     ChannelDef def;
     def.number       = channelNumber;
     def.name         = o.value(QLatin1String("name")).toString();
-    def.seed         = static_cast<quint32>(o.value(QLatin1String("seed")).toDouble(channelNumber));
+    def.seed         = sanitizedSeed(o.value(QLatin1String("seed")),
+                                      static_cast<quint32>(channelNumber));
     def.horizonHours = double(schedule_days()) * 24.0;
     def.order        = orderingFromString(o.value(QLatin1String("order")).toString());
     def.rotation     = rotationAt(channelNumber, nowMs());
@@ -3689,6 +3786,11 @@ TrackPreference VirtualChannelsBackend::trackPreference() const {
 // Keeping the dial ahead of the clock
 // ---------------------------------------------------------------------------
 
+void VirtualChannelsBackend::bumpSweepGeneration() {
+    ++m_sweepGeneration;
+    if (m_topUpRunner) m_topUpRunner->cancel();
+}
+
 void VirtualChannelsBackend::top_up_schedules() {
     if (m_genActive) {
         qDebug("[VirtualChannels] top-up skipped: channel %d is already building", m_genChannel);
@@ -3704,35 +3806,70 @@ void VirtualChannelsBackend::top_up_schedules() {
     const qint64 now     = nowMs();
     m_topUpQueue.clear();
 
-    QFile f(channelsFilePath());
-    if (!f.open(QIODevice::ReadOnly)) return;
-    const QJsonArray channels = QJsonDocument::fromJson(f.readAll())
-                                    .object().value(QLatin1String("channels")).toArray();
-    f.close();
+    // Cancel before snapshotting: a sweep already in flight is abandoned, not
+    // queued behind this one.
+    bumpSweepGeneration();
 
-    QSet<int> preCached;
-    for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) preCached.insert(it.key());
+    vchan::ScanRequest request;
+    request.generation = m_sweepGeneration;
+    request.channelsPath = channelsFilePath();
+    request.pathFor = [root = m_dataRoot](int channelNumber) {
+        return root + QStringLiteral("/channels/schedule/%1.json").arg(channelNumber);
+    };
+    request.nowMs = now;
+    request.floorMs = floorMs;
+    request.tunedChannel = m_tunedChannel;
+    request.maxChannelsJsonBytes = vchan::kDefaultMaxChannelsJsonBytes;
 
-    for (const QJsonValue &v : channels) {
-        const int n = v.toObject().value(QLatin1String("number")).toInt(-1);
-        if (n < 0) continue;
-        if (n == m_tunedChannel) continue;
+    m_sweepPreCached.clear();
+    for (auto it = m_cache.cbegin(); it != m_cache.cend(); ++it) {
+        m_sweepPreCached.insert(it.key());
+        vchan::CacheView view;
+        view.mtimeMs   = it->mtimeMs;
+        view.horizonEnd = it->schedule.horizonEnd();
+        view.valid     = it->schedule.isValid();
+        request.cache.insert(it.key(), view);
+    }
+    m_sweepNow    = now;
+    m_sweepFloorMs = floorMs;
 
-        const ChannelSchedule &sched = scheduleFor(n);
-        const qint64 reach = sched.isValid() ? sched.horizonEnd() - now : 0;
-        if (reach < floorMs) m_topUpQueue.append(n);
-        if (!preCached.contains(n)) invalidateCache(n);
+    m_topUpRunner->submit(request);
+}
+
+void VirtualChannelsBackend::onSweepFinished(quint64 generation) {
+    if (generation != m_sweepGeneration) return;
+
+    vchan::ScanResult result;
+    if (!m_topUpRunner->takeResult(generation, &result)) return;
+    if (!result.completed || m_genActive || m_rebuildTotal > 0) return;
+
+    if (!result.error.isEmpty())
+        qWarning("[VirtualChannels] top-up scan: %s", qPrintable(result.error));
+
+    QVector<int> dry;
+    for (const vchan::RowResult &row : result.rows) {
+        emitScheduleWarning(row.n, row);
+        if (row.loaded) {
+            CachedSchedule entry;
+            entry.mtimeMs  = row.mtimeMs;
+            entry.error    = row.warning;
+            entry.schedule = row.schedule;
+            m_cache.insert(row.n, entry);
+        }
+        if (!m_sweepPreCached.contains(row.n)) invalidateCache(row.n);
+        const qint64 reach = row.valid ? row.horizonEnd - m_sweepNow : 0;
+        if (reach < m_sweepFloorMs) dry.append(row.n);
     }
 
-    if (m_topUpQueue.isEmpty()) {
+    if (dry.isEmpty()) {
         qDebug("[VirtualChannels] top-up: nothing is close to running dry");
         return;
     }
 
     qDebug("[VirtualChannels] top-up: %lld channel(s) within a day of running dry "
            "(building %d day(s) ahead)",
-           static_cast<long long>(m_topUpQueue.size()), schedule_days());
-    m_rebuildQueue = m_topUpQueue;
+           static_cast<long long>(dry.size()), schedule_days());
+    m_rebuildQueue = dry;
     m_topUpQueue.clear();
     regenerate(m_rebuildQueue.takeFirst());
 }
@@ -3956,6 +4093,7 @@ void VirtualChannelsBackend::rebuild_all() {
     }
 
     m_rebuildTotal  = int(m_rebuildQueue.size());
+    bumpSweepGeneration();   // a sweep finishing now must not add to this rebuild
     m_rebuildOk     = 0;
     m_rebuildFailed = 0;
     qInfo("[VirtualChannels] rebuild all: %d channels", m_rebuildTotal);
@@ -5705,7 +5843,13 @@ QVector<DayPlan> VirtualChannelsBackend::readPlans(const QJsonObject &channel) {
             block.id      = nextId++;
             block.name    = bo.value(QLatin1String("name")).toString().trimmed();
             block.ref     = bo.value(QLatin1String("ref")).toString().trimmed();
-            block.minutes = bo.value(QLatin1String("minutes")).toInt(0);
+            // Persisted JSON is hand-editable and survives restart, so the UI
+            // edit path's bound can be bypassed. Clamp oversized minutes here
+            // too. Leave non-positive values alone: a missing key's toInt(0)
+            // default must still be rejected by PlanBlock::isValid(), rather
+            // than promoted into a phantom 1-minute block.
+            const int rawMinutes = bo.value(QLatin1String("minutes")).toInt(0);
+            block.minutes = rawMinutes > 0 ? qBound(1, rawMinutes, 24 * 60) : rawMinutes;
             for (const QJsonValue &f : bo.value(QLatin1String("intros")).toArray())
                 if (!f.toString().trimmed().isEmpty()) block.intros << f.toString().trimmed();
             for (const QJsonValue &f : bo.value(QLatin1String("outros")).toArray())

@@ -1,0 +1,56 @@
+{
+  "pinned_commit": "7703a5e9449113603af84848248f8e4b509b3127",
+  "combined_sha256": "83e4ad9685e17f353e002368d8b87149ebc74b62fec30949d41b10dd160b0f26",
+  "slices": [
+    {
+      "label": "channel-schedule-enum-helpers",
+      "source": "src/modules/virtual_channels/ChannelSchedule.cpp",
+      "lines": [
+        26,
+        66
+      ],
+      "sha256": "8cc607b4ff5588b150c3b6f3199fd28a6d6565c0d840e8f068573a6ca82c0be3",
+      "bytes": 1912
+    },
+    {
+      "label": "ChannelSchedule::fromJson",
+      "source": "src/modules/virtual_channels/ChannelSchedule.cpp",
+      "lines": [
+        72,
+        167
+      ],
+      "sha256": "9b7f238d265e79c18e136f43cb2afaf7ab01f334b3b76f96867e5d0826cf0e96",
+      "bytes": 3960
+    },
+    {
+      "label": "ChannelSchedule::load",
+      "source": "src/modules/virtual_channels/ChannelSchedule.cpp",
+      "lines": [
+        169,
+        184
+      ],
+      "sha256": "3865d319d297338a6e10306e91fd019e86e22114e518f61c60572b3f7bed3ea1",
+      "bytes": 576
+    },
+    {
+      "label": "VirtualChannelsBackend::scheduleFor",
+      "source": "src/modules/virtual_channels/VirtualChannelsBackend.cpp",
+      "lines": [
+        328,
+        349
+      ],
+      "sha256": "3023e07cc531fa166f02b0d33c32f76d892f1dfe7e82e7e88463135720b2e8db",
+      "bytes": 860
+    },
+    {
+      "label": "VirtualChannelsBackend::top_up_schedules",
+      "source": "src/modules/virtual_channels/VirtualChannelsBackend.cpp",
+      "lines": [
+        3692,
+        3738
+      ],
+      "sha256": "32998574c03436b57dab1a7c6cfdbd82c345d8b87aeb9f537cb2726b63cf182b",
+      "bytes": 1795
+    }
+  ]
+}

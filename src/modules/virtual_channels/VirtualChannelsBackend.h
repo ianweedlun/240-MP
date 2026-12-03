@@ -3,6 +3,7 @@
 #include <optional>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonValue>
 #include <QPair>
 #include <QSet>
 #include <QObject>
@@ -12,6 +13,7 @@
 #include <QVariantMap>
 
 #include "ChannelSchedule.h"
+#include "TopUpScanRunner.h"
 #include "LocalLibrary.h"
 #include "ChannelTuner.h"
 #include "DurationProbe.h"
@@ -25,6 +27,10 @@ class QTimer;
 
 namespace vchan {
 class TVDBNetworkResolver; // forward: used as a pointer member only
+
+// Persisted seeds are user-editable JSON numbers. Validate before casting so
+// out-of-range or non-finite values cannot reach the schedule generator.
+quint32 sanitizedSeed(const QJsonValue &value, quint32 fallback);
 } // namespace vchan
 
 class VirtualChannelsBackend : public QObject {
@@ -38,6 +44,11 @@ public:
                                     QObject *embyBackend = nullptr,
                                     QObject *parent = nullptr);
     ~VirtualChannelsBackend() override;
+
+    // Request cookie echoed by Plex/Jellyfin/Emby on their tagged stream-URL
+    // signal. 0 = untagged legacy, 1 = channel preview, 2 = channel tune.
+    // Keep values in sync with the three backends (they travel as a plain int).
+    enum class StreamFlow : int { None = 0, Preview = 1, Tune = 2 };
 
     Q_INVOKABLE QVariantList get_channels();
 
@@ -370,8 +381,13 @@ public slots:
     void onSettingChanged(const QString &moduleId, const QString &key, const QVariant &value);
 
 private slots:
+    // Legacy slots stay for QML-driven requests. They are fail-closed: only
+    // a tagged reply may mutate channel preview/tune state.
     void onPlexStreamUrlReady(const QString &url, const QString &plexToken);
     void onServerStreamUrlReady(const QString &url);
+    void onPlexStreamUrlReadyTagged(const QString &url, const QString &plexToken,
+                                    int flow, quint64 generation);
+    void onServerStreamUrlReadyTagged(const QString &url, int flow, quint64 generation);
     void onServerItemLoaded(const QVariant &detail);
     void onPlexItemLoaded(const QVariant &detail);
     void onPlexLibrariesLoaded(const QVariant &libraries);
@@ -434,6 +450,12 @@ private:
     QTimer *m_urlTimer = nullptr;
     bool    m_urlPending = false;
     QVariantMap m_urlDescriptor;
+    // The active stream-URL request's cookie. Bumped on every new preview or
+    // tune request so a late reply from a cancelled one is rejected before it
+    // can clear m_urlPending or overwrite m_urlDescriptor.
+    int      m_activeFlow = 0;
+    quint64  m_activeGeneration = 0;
+    quint64  m_generationCounter = 0;
     QString m_plexAwaitingDetailFor;
 
     enum class PlexStage { Idle, Libraries, Shows, Seasons, Episodes,
@@ -518,6 +540,17 @@ private:
 
     void armNightlySweep();
     QTimer *m_sweepTimer = nullptr;
+
+    // The top-up walk runs on a dedicated worker; the owner only snapshots and
+    // commits. Every generation bump cancels an in-flight scan (latest-wins).
+    vchan::TopUpScanRunner *m_topUpRunner = nullptr;
+    quint64 m_sweepGeneration = 0;
+    QSet<int> m_sweepPreCached;
+    qint64 m_sweepNow   = 0;
+    qint64 m_sweepFloorMs = 0;
+    void bumpSweepGeneration();
+    void onSweepFinished(quint64 generation);
+
     QVector<int> m_topUpQueue;
     int  m_tunedChannel = -1;
 
@@ -677,7 +710,7 @@ private:
                              const QVariantList &subtitles, const QString &partAudio,
                              const QString &partSubtitle);
     void    describeTracks(QVariantMap &m, bool transcoded) const;
-    bool    deliverPreviewUrl(const QString &url, const QString &token = QString());
+    bool    deliverPreviewUrl(const QString &url, const QString &token, int flow);
     int     m_previewChannel  = -1;
     int     m_previewSlot     = -1;
     qint64  m_previewPosition = 0;

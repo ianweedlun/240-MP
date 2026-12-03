@@ -11,6 +11,7 @@
 
 // Backend for the YouTube module
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -29,6 +30,7 @@
 #include <QXmlStreamReader>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 
 static const char *kSubscriptionsFileName = "youtube_subscriptions.txt";
@@ -303,7 +305,9 @@ static bool parseRssFeed(const QByteArray &data, const QString &channelId,
     bool inEntry = false;
     QString videoId, title, altLink;
     QDateTime published;
+    constexpr int kMaxEntries = 100;  // aligned with kMaxFeedItems (YouTubeBackend.h)
     while (!xml.atEnd()) {
+        if (videos->size() >= kMaxEntries) break;
         xml.readNext();
         if (xml.isStartElement()) {
             const auto name = xml.name();
@@ -356,9 +360,15 @@ void YouTubeBackend::refreshChannel(const QString &channelId) {
         reply->deleteLater();
         ChannelEntry &e = m_channels[channelId];
         if (reply->error() == QNetworkReply::NoError) {
+            // YT-RSS-FEED-UNBOUNDED-01: readAll() copies the reply buffer (~2x
+            // resident). 2 MiB is >100x a real 100-entry feed (~18 KiB) and bounds
+            // that cost to ~4 MiB. Oversized replies skip readAll() entirely; the
+            // failure path below keeps the last good cache and retries later.
+            constexpr qint64 kMaxFeedBytes = 2 * 1024 * 1024;
+            const bool oversized = reply->bytesAvailable() > kMaxFeedBytes;
             QString name;
             QVariantList videos;
-            if (parseRssFeed(reply->readAll(), channelId, &name, &videos)) {
+            if (!oversized && parseRssFeed(reply->readAll(), channelId, &name, &videos)) {
                 for (QVariant &v : videos) {
                     QVariantMap m = v.toMap();
                     m["channelName"] = name;
@@ -1041,8 +1051,20 @@ void YouTubeBackend::ensureSponsorCacheLoaded()
                 m_sponsorCache.insert(vid, yt::segmentsFromRows(rowArray));
                 // Keep the ORIGINAL stamp (0 = pre-stamp legacy entry) through
                 // the prune; re-stamping happens only AFTER ordering, below.
-                m_sponsorFetchedAt.insert(vid, static_cast<qint64>(
-                    o.value(QStringLiteral("fetchedAt")).toDouble(0)));
+                // A corrupt/hostile file may carry a non-numeric, non-finite,
+                // negative or absurd fetchedAt. Casting that double unchecked
+                // is float-to-integer UB and a future-dated stamp poisons the
+                // success TTL forever, so accept only a finite positive value
+                // below 2^53 (exact milliseconds); everything else becomes 0
+                // and the existing <= 0 restamp below supplies a fresh window.
+                const QJsonValue fetchedAtValue = o.value(QStringLiteral("fetchedAt"));
+                double fetchedAtDouble = 0.0;
+                if (fetchedAtValue.isDouble()) {
+                    const double candidate = fetchedAtValue.toDouble(0);
+                    if (std::isfinite(candidate) && candidate > 0.0 && candidate <= 9e15)
+                        fetchedAtDouble = candidate;
+                }
+                m_sponsorFetchedAt.insert(vid, static_cast<qint64>(fetchedAtDouble));
                 // Rebuild the recency index in file order (writes are
                 // MRU-first); legacy files have no hit-recency signal.
                 ytlru::appendIfAbsent(m_sponsorLru, vid);
@@ -1589,7 +1611,7 @@ QString YouTubeBackend::warmToken(const QString &videoId,
 }
 
 void YouTubeBackend::launchUrlResolve(const QString &videoId, const QString &resolution,
-                                         const QString &key)
+                                         const QString &key, bool deferOnBusy)
 {
     if (negativeCacheBlocks(videoId)) {
         // A blocked video is a failure terminal like any other. Emitting
@@ -1599,9 +1621,9 @@ void YouTubeBackend::launchUrlResolve(const QString &videoId, const QString &res
         finishUrlResolve(key);
         return;
     }
-    // One Innertube attempt per key. A spent key or a busy resolver means this
-    // key never resolves in-process — surface a transient failure (the
-    // yt-dlp ladder is gone, NEG-01 convergence).
+    // One Innertube attempt per key. A spent key means this key's in-process
+    // attempt already ran and did not produce a playable pair, so it surfaces
+    // RESOLVE_BUSY instead of re-resolving forever.
     if (m_itTried.contains(key)) {
         emit playbackResolveFailed(videoId, QStringLiteral("RESOLVE_BUSY"));
         finishUrlResolve(key);
@@ -1609,12 +1631,67 @@ void YouTubeBackend::launchUrlResolve(const QString &videoId, const QString &res
     }
     m_itTried.insert(key);
     if (!m_itResolver->resolve(videoId, resolution, key)) {
-        // Resolver busy with another key: this key never got a completion
-        // signal. Surface a transient failure instead of stalling or spawning.
+        // The single in-process resolver is serving another key. That is a
+        // transient scheduling fact, not a verdict on this video: while the
+        // list warm-up churns a 100-row feed, a press landing in that window
+        // used to be answered with a terminal RESOLVE_BUSY and the Player
+        // showed "THIS VIDEO IS UNAVAILABLE" for a video that plays fine
+        // (issue #226). Queue it instead and launch it the moment the
+        // in-flight attempt finishes; the Player's 4 s watchdog remains the
+        // outer cap, so a resolver that never frees still ends in the ytdl
+        // fallback rather than a stuck LOADING screen.
         m_itTried.remove(key);
+        if (deferOnBusy && deferUrlResolve(videoId, resolution, key))
+            return;
         emit playbackResolveFailed(videoId, QStringLiteral("RESOLVE_BUSY"));
         finishUrlResolve(key);
     }
+}
+
+bool YouTubeBackend::deferUrlResolve(const QString &videoId, const QString &resolution,
+                                     const QString &key)
+{
+    for (const DeferredResolve &queued : m_deferredResolves) {
+        if (queued.key == key)
+            return true; // already parked: one launch is enough
+    }
+    if (m_deferredResolves.size() >= kDeferredResolveMax)
+        return false;
+    m_deferredResolves.append({videoId, resolution, key});
+    qWarning("[Youtube] resolve deferred vid=%s queue=%lld", qPrintable(videoId),
+             static_cast<long long>(m_deferredResolves.size()));
+    return true;
+}
+
+bool YouTubeBackend::pumpDeferredResolve()
+{
+    while (!m_deferredResolves.isEmpty()) {
+        const DeferredResolve next = m_deferredResolves.takeFirst();
+        // A warm resolve for the same key cannot have filled this pair (the key
+        // stays in m_resolveKeys while it is parked), but a cached pair may
+        // have been minted by the warm-403 cure meanwhile. Both make the
+        // parked work redundant: drop it and let the next entry go.
+        const bool blocked = negativeCacheBlocks(next.videoId);
+        if (hasFreshUrlPair(next.key) || blocked) {
+            m_resolveKeys.remove(next.key);
+            // A parked key can also OWN the warm chain. Dropping it without
+            // clearing that ownership would leave the chain permanently
+            // stalled, since only its completion pumps the next entry.
+            if (m_warmChainKey == next.key)
+                m_warmChainKey.clear();
+            if (blocked)
+                emit playbackResolveFailed(next.videoId, QStringLiteral("NEGATIVE_CACHE"));
+            continue;
+        }
+        if (m_itResolver->inFlight()) {
+            m_deferredResolves.prepend(next); // resolver still busy: same order
+            return false;
+        }
+        qWarning("[Youtube] resolve deferred-launch vid=%s", qPrintable(next.videoId));
+        launchUrlResolve(next.videoId, next.resolution, next.key, /*deferOnBusy=*/false);
+        return true;
+    }
+    return false;
 }
 
 // #128 live route: one bounded GET of the HLS master, shaped to the resolution
@@ -1646,13 +1723,42 @@ void YouTubeBackend::launchHlsResolve(const QString &videoId, const QString &res
                 QString::fromUtf8(body), QUrl(hlsUrl),
                 ytstream::maxHeightForResolution(resolution));
             if (!shaped.isEmpty()) {
+                // QSaveFile writes to a private temp in the same directory and
+                // commit() atomically renames it over the target, so a short or
+                // failed write never replaces a good playlist. The PID in the
+                // name gives each process its own target — concurrent app
+                // instances cannot truncate each other's shaped master.
                 const QString path = QDir::tempPath() + QStringLiteral("/240mp-yt-hls-")
-                                     + videoId + QStringLiteral(".m3u8");
-                QFile f(path);
-                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                    f.write(shaped.toUtf8());
-                    f.close();
+                                     + videoId + QStringLiteral("-")
+                                     + QString::number(QCoreApplication::applicationPid())
+                                     + QStringLiteral(".m3u8");
+                QSaveFile f(path);
+                bool committed = false;
+                const QByteArray bytes = shaped.toUtf8();
+                if (f.open(QIODevice::WriteOnly)) {
+                    const qint64 written = f.write(bytes);
+                    // QFile buffers: an RLIMIT_FSIZE short write can report a
+                    // full count here and only fail at commit()'s flush.
+                    committed = (written == bytes.size())
+                             && (f.error() == QFileDevice::NoError)
+                             && f.commit();
+                    // Qt versions differ on whether a flush failure at commit()
+                    // is reported as an error (6.4/6.7 can return true after a
+                    // short write under RLIMIT_FSIZE). Verify what actually
+                    // landed on disk before handing the path to mpv.
+                    if (committed) {
+                        QFile served(path);
+                        committed = served.open(QIODevice::ReadOnly)
+                                 && served.readAll() == bytes;
+                    }
+                }
+                if (committed) {
                     playlistPath = path;
+                } else {
+                    // QSaveFile has already discarded its temp; drop any stale
+                    // target too so no partial/old playlist can be served.
+                    f.cancelWriting();
+                    QFile::remove(path);
                 }
             }
         }
@@ -1697,10 +1803,14 @@ void YouTubeBackend::finishUrlResolve(const QString &key)
 {
     m_itTried.remove(key);
     m_resolveKeys.remove(key);
-    if (m_warmChainKey == key) {
+    if (m_warmChainKey == key)
         m_warmChainKey.clear();
+    // A parked resolve outranks the speculative warm chain: the viewer is
+    // waiting on it, and the warm queue resumes as soon as it settles.
+    if (pumpDeferredResolve())
+        return;
+    if (m_warmChainKey.isEmpty())
         pumpWarmQueue();
-    }
 }
 
 void YouTubeBackend::pumpWarmQueue()
@@ -1719,7 +1829,7 @@ void YouTubeBackend::pumpWarmQueue()
         m_warmChainKey = key;
         m_resolveKeys.insert(key);
         qWarning("[Youtube] warm take vid=%s", qPrintable(videoId));
-        launchUrlResolve(videoId, resolution, key);
+        launchUrlResolve(videoId, resolution, key, /*deferOnBusy=*/true);
         return;
     }
 }
@@ -1783,11 +1893,15 @@ void YouTubeBackend::resolvePlayback(const QString &videoId, const QString &reso
         emit resolveTelemetry(videoId, QStringLiteral("cache"), 0);
         return; // fresh window already on file
     }
-    if (m_resolveKeys.contains(key)
-        || m_warmQueue.contains(warmToken(videoId, resolution)))
-        return; // a resolve is already in flight, or queued behind the warm chain
+    if (m_resolveKeys.contains(key))
+        return; // in flight, or parked behind the attempt that is in flight
+    // The speculative warm pass may have this very row queued behind a whole
+    // list page. A play is the action the viewer is waiting on: take it out of
+    // the backlog and resolve it now; the warm chain keeps the rest.
+    if (m_warmQueue.removeAll(warmToken(videoId, resolution)) > 0)
+        qWarning("[Youtube] warm promote vid=%s", qPrintable(videoId));
     m_resolveKeys.insert(key);
-    launchUrlResolve(videoId, resolution, key);
+    launchUrlResolve(videoId, resolution, key, /*deferOnBusy=*/true);
 }
 
 void YouTubeBackend::warmResumePlayback(const QString &resolution)
@@ -1883,12 +1997,32 @@ void YouTubeBackend::ensureAuthLoaded()
     const QJsonObject doc = QJsonDocument::fromJson(f.readAll()).object();
     m_accessToken         = doc.value(QStringLiteral("access")).toString();
     m_refreshToken        = doc.value(QStringLiteral("refresh")).toString();
-    m_accessExpiresEpoch  = static_cast<qint64>(doc.value(QStringLiteral("expires")).toDouble());
+    // A hand-edited/corrupt auth file can carry a non-numeric, negative or
+    // absurd `expires`. Casting that double unchecked is float-to-integer UB
+    // (UBSan float-cast-overflow; x86 wraps to INT64_MIN) and a poisoned
+    // epoch then masquerades as a credential decision. Accept only a finite
+    // positive value at or below 9e15 s (well inside 2^53, so every accepted
+    // value stays exact); everything else normalizes to the legacy 0/unknown
+    // epoch. A PRESENT but rejected value is flagged so credential decisions
+    // refuse it; an absent or literal 0 keeps the legacy "TTL unknown" state.
+    const QJsonValue expiresValue = doc.value(QStringLiteral("expires"));
+    m_accessExpiresEpoch = 0;
+    if (expiresValue.isDouble()) {
+        const double candidate = expiresValue.toDouble();
+        if (std::isfinite(candidate) && candidate > 0.0 && candidate <= 9e15)
+            m_accessExpiresEpoch = static_cast<qint64>(candidate);
+        else if (candidate != 0.0)
+            m_accessExpiresInvalid = true;
+    } else if (!expiresValue.isUndefined() && !expiresValue.isNull()) {
+        m_accessExpiresInvalid = true;
+    }
     // Expired-but-refreshable is ordinary life (access tokens last ~1h): revive
     // at FIRST auth touch, not behind a signed-in UI gate — the gate is what
     // hid the very entry point whose only path back to refresh lived below it.
+    // A corrupt-but-refreshable credential arms the same swap as an expired one.
     if (!m_refreshToken.isEmpty()
-        && ytauth::accessExpired(m_accessExpiresEpoch, QDateTime::currentMSecsSinceEpoch() / 1000))
+        && (m_accessExpiresInvalid
+            || ytauth::accessExpired(m_accessExpiresEpoch, QDateTime::currentMSecsSinceEpoch() / 1000)))
         requestRefresh();
 }
 
@@ -1942,6 +2076,11 @@ bool YouTubeBackend::signedIn()
     ensureAuthLoaded();
     if (m_accessToken.isEmpty())
         return false;
+    // A corrupt persisted expiry carries no usable credential: without a
+    // refresh token there is nothing to revive it, so do not report it live.
+    // With one, presence alone keeps it usable (see below).
+    if (m_accessExpiresInvalid)
+        return !m_refreshToken.isEmpty();
     const qint64 now = QDateTime::currentMSecsSinceEpoch() / 1000;
     // A credential with a refresh token is USABLE even past its access-token
     // expiry: loaders revive on demand. Gating this on liveness alone is the
@@ -1955,10 +2094,13 @@ QVariantMap YouTubeBackend::check_signin()
     ensureAuthLoaded();
     QVariantMap m;
     const qint64 now = QDateTime::currentMSecsSinceEpoch() / 1000;
-    // refreshable counts as signed-in (see signedIn() above)
+    // refreshable counts as signed-in (see signedIn() above). A corrupt
+    // persisted expiry is not usable without a refresh token.
     m[QStringLiteral("signedIn")]      = !m_accessToken.isEmpty()
-            && (!ytauth::accessExpired(m_accessExpiresEpoch, now)
-                || !m_refreshToken.isEmpty());
+            && (m_accessExpiresInvalid
+                ? !m_refreshToken.isEmpty()
+                : (!ytauth::accessExpired(m_accessExpiresEpoch, now)
+                   || !m_refreshToken.isEmpty()));
     m[QStringLiteral("hasRefresh")]    = !m_refreshToken.isEmpty();
     m[QStringLiteral("pairingActive")] = m_pairActive;
     // Ladder telemetry — presence word only, cookie bytes never leave the file.

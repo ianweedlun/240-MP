@@ -1174,6 +1174,21 @@ bool InputManager::eventFilter(QObject *obj, QEvent *event) {
     }
 #endif
 
+    // Keypad Enter arrives as Qt::Key_Enter, a distinct key from Qt::Key_Return,
+    // but QML's convenience handler `Keys.onReturnPressed` fires for Return only.
+    // Every view built on it (module list, the YouTube lists) therefore ignored
+    // the keypad key even though the action map treats both as Select. Re-deliver
+    // it as Return so each view sees one select key whatever the source emits.
+    // Placed after the raw-key observation and the remap/capture blocks: a
+    // physical press still logs exactly one decision row (the re-delivered copy
+    // is app-synthetic), and a user remap of the keypad key still wins. Release
+    // and autorepeat are re-delivered with the press so held-key behaviour is
+    // unchanged, while a focused text field keeps the untouched key to type.
+    if (!synthetic && ke->key() == Qt::Key_Enter && !textInputHasFocus()) {
+        postKey(Qt::Key_Return, type, ke->isAutoRepeat());
+        return true;
+    }
+
     // HID media keys drive mpv directly over IPC (sendKey no-ops when mpv isn't
     // running, so they're harmless while browsing). Volume keys repeat while
     // held; the rest fire once per press so a held key is a single seek/chapter

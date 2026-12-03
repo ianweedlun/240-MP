@@ -394,16 +394,45 @@ private:
     // resolve never loops.
     QSet<QString> m_itTried;
     void                launchUrlResolve(const QString &videoId, const QString &resolution,
-                                          const QString &key);
+                                          const QString &key, bool deferOnBusy);
     void                launchHlsResolve(const QString &videoId, const QString &resolution,
                                          const QString &key, const QString &hlsUrl,
                                          bool postLive);
     void                finishUrlResolve(const QString &key);
     void                pumpWarmQueue();
 
+    // Resolves that lost the race to the single in-process resolver (issue
+    // #226). A user pressing Enter while the list warm-up holds the resolver
+    // used to get a terminal RESOLVE_BUSY, which the Player rendered as
+    // "THIS VIDEO IS UNAVAILABLE". These keys are parked here instead and
+    // launched the moment the in-flight attempt finishes — the Player's 4 s
+    // watchdog stays the outer cap, so a stalled resolver still falls back to
+    // mpv's ytdl path rather than trapping the view.
+    struct DeferredResolve {
+        QString videoId;
+        QString resolution;
+        QString key;
+    };
+    QList<DeferredResolve> m_deferredResolves;
+    // Queue one key behind the in-flight resolve. False when the key is already
+    // queued (the caller then has nothing left to do) or the queue is full.
+    bool deferUrlResolve(const QString &videoId, const QString &resolution,
+                         const QString &key);
+    // Launch the next queued resolve if the resolver is free. Returns true when
+    // it handed the resolver to a queued key (so the speculative warm chain
+    // must wait its turn).
+    bool pumpDeferredResolve();
+    static constexpr int kDeferredResolveMax = 8;  // user presses cannot fan out
+
     // Plan D auth/device-flow state (tokens NEVER appear in telemetry/logs).
     QString m_accessToken, m_refreshToken;
-    qint64 m_accessExpiresEpoch = 0;   // epoch seconds; 0 = unknown
+    qint64 m_accessExpiresEpoch = 0;   // epoch seconds; 0 = unknown TTL
+    // Set when youtube_auth.json carried a PRESENT but corrupt `expires`
+    // (non-numeric, negative or out of range). The epoch is still normalized
+    // to the legacy 0/unknown, but credential decisions treat the value as
+    // unusable: signedIn()/check_signin() refuse it without a refresh token
+    // and ensureAuthLoaded() arms a swap when one is present.
+    bool   m_accessExpiresInvalid = false;
     bool   m_refreshInFlight = false;  // one token swap at a time (replay flags ride it)
     bool   mAuthLoaded = false;        // lazy one-time youtube_auth.json read
     bool   m_pairActive = false;       // a device-flow poll loop is running
