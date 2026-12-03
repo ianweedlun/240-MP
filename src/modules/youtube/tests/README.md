@@ -81,6 +81,50 @@ attempt). `near-deadline` and `fast-healthy` PASS.
 
 # YouTube resolver test instruments
 
+## List warm-up / user play race (`yt-resolve-busy-defer`)
+
+Regression gate for issue #226: the single in-process resolver serves one key
+at a time, and opening a list warms its rows through that same resolver. A
+user-initiated play landing inside a warm-up window used to be answered with a
+terminal `RESOLVE_BUSY`, which the Player rendered as
+`PLAYBACK FAILED / THIS VIDEO IS UNAVAILABLE` with no retry.
+
+Contract under test:
+- A resolve that loses the race is parked and launched when the in-flight
+  attempt finishes — it must not surface as a terminal failure.
+- A play of a row still sitting in the warm queue is promoted out of the
+  backlog instead of waiting behind the whole speculative pass.
+- A spent key (one in-process attempt already made, cached pair evicted
+  without a retry allowance) stays terminal: one `RESOLVE_BUSY` per press, one
+  bounded attempt, and never a resolve that retries on its own.
+
+Files:
+- `YtResolveBusyProbe.cpp` — C++ instrument: constructs the real
+  `YouTubeBackend` (and therefore the real `YtInnertubeResolver`), occupies the
+  resolver with a genuine in-flight warm resolve, then records every
+  `playbackUrlReady` / `playbackResolveFailed` / `resolveTelemetry` event and
+  prints one `result=<json>` line. No stubbed busy flag.
+- `run_resolve_busy_case.py` — owns the fixture lifecycle (ephemeral cert +
+  loopback proxy, both reused from `run_contract_case.py`), runs the probe, and
+  asserts the probe counters plus the proxy's Player-request ORDER. The order is
+  what proves the play jumped the queue: the fixture logs the `videoId` each
+  Player POST carries.
+- `fixture_proxy.py` — shared loopback CONNECT+TLS fixture; its request rows now
+  carry a `video` field for `/youtubei/v1/player` posts.
+
+Expected result: PASS on the shipped code. On the pre-fix snapshot the
+deferral and queue-jump invariants fail (`fail userplay000 reason=RESOLVE_BUSY`
+at t=0, Player order `occupy, queued, promote`); the spent-key arm is the
+control and passes on both sides.
+
+Run:
+
+```sh
+cmake -B build-test -DBUILD_TESTS=ON
+cmake --build build-test --target yt-resolve-busy-probe
+ctest --test-dir build-test -R yt-resolve-busy --output-on-failure
+```
+
 ## MEM-02 visitorData size-cap regression (`yt-visitordata-cap-*`)
 
 Two-sided CTest regression for the bounded streaming visitorData scan in

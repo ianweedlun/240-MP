@@ -2314,6 +2314,36 @@ if(BUILD_TESTS)
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     endforeach()
 
+    # List-warm-up / user-play race (issue #226): the single in-process resolver
+    # is occupied by the speculative warm pass, and a user play that lands in
+    # that window must queue and reach playback instead of surfacing a terminal
+    # RESOLVE_BUSY. Real YouTubeBackend + real resolver against the loopback
+    # fixture proxy (busy is a genuine in-flight request). A spent key must stay
+    # terminal with no resolve loop. See src/modules/youtube/tests/README.md.
+    #   ctest --test-dir build-test -R yt-resolve-busy --output-on-failure
+    add_executable(yt-resolve-busy-probe
+        src/modules/youtube/tests/YtResolveBusyProbe.cpp
+        src/modules/youtube/YouTubeBackend.cpp
+        src/modules/youtube/YtInnertubeResolver.cpp)
+    set_target_properties(yt-resolve-busy-probe PROPERTIES
+        AUTOMOC ON CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(yt-resolve-busy-probe PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/innertube-qt/src
+        ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(yt-resolve-busy-probe PRIVATE
+        Qt6::Core Qt6::Network innertube-qt)
+    if(NOT MSVC)
+        target_compile_options(yt-resolve-busy-probe PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME yt-resolve-busy-defer
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/youtube/tests/run_resolve_busy_case.py
+            --probe $<TARGET_FILE:yt-resolve-busy-probe>
+            --fixture ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/youtube/tests/fixture_proxy.py)
+    set_tests_properties(yt-resolve-busy-defer PROPERTIES
+        TIMEOUT 180
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
     # MEM-02 visitorData size-cap regression (two-sided, loopback TLS fixture,
     # no live network): healthy controls (small page, real 450-char token,
     # chunk-boundary straddles) must resolve ok=1 with the EXACT token chained

@@ -1611,7 +1611,7 @@ QString YouTubeBackend::warmToken(const QString &videoId,
 }
 
 void YouTubeBackend::launchUrlResolve(const QString &videoId, const QString &resolution,
-                                         const QString &key)
+                                         const QString &key, bool deferOnBusy)
 {
     if (negativeCacheBlocks(videoId)) {
         // A blocked video is a failure terminal like any other. Emitting
@@ -1621,9 +1621,9 @@ void YouTubeBackend::launchUrlResolve(const QString &videoId, const QString &res
         finishUrlResolve(key);
         return;
     }
-    // One Innertube attempt per key. A spent key or a busy resolver means this
-    // key never resolves in-process — surface a transient failure (the
-    // yt-dlp ladder is gone, NEG-01 convergence).
+    // One Innertube attempt per key. A spent key means this key's in-process
+    // attempt already ran and did not produce a playable pair, so it surfaces
+    // RESOLVE_BUSY instead of re-resolving forever.
     if (m_itTried.contains(key)) {
         emit playbackResolveFailed(videoId, QStringLiteral("RESOLVE_BUSY"));
         finishUrlResolve(key);
@@ -1631,12 +1631,67 @@ void YouTubeBackend::launchUrlResolve(const QString &videoId, const QString &res
     }
     m_itTried.insert(key);
     if (!m_itResolver->resolve(videoId, resolution, key)) {
-        // Resolver busy with another key: this key never got a completion
-        // signal. Surface a transient failure instead of stalling or spawning.
+        // The single in-process resolver is serving another key. That is a
+        // transient scheduling fact, not a verdict on this video: while the
+        // list warm-up churns a 100-row feed, a press landing in that window
+        // used to be answered with a terminal RESOLVE_BUSY and the Player
+        // showed "THIS VIDEO IS UNAVAILABLE" for a video that plays fine
+        // (issue #226). Queue it instead and launch it the moment the
+        // in-flight attempt finishes; the Player's 4 s watchdog remains the
+        // outer cap, so a resolver that never frees still ends in the ytdl
+        // fallback rather than a stuck LOADING screen.
         m_itTried.remove(key);
+        if (deferOnBusy && deferUrlResolve(videoId, resolution, key))
+            return;
         emit playbackResolveFailed(videoId, QStringLiteral("RESOLVE_BUSY"));
         finishUrlResolve(key);
     }
+}
+
+bool YouTubeBackend::deferUrlResolve(const QString &videoId, const QString &resolution,
+                                     const QString &key)
+{
+    for (const DeferredResolve &queued : m_deferredResolves) {
+        if (queued.key == key)
+            return true; // already parked: one launch is enough
+    }
+    if (m_deferredResolves.size() >= kDeferredResolveMax)
+        return false;
+    m_deferredResolves.append({videoId, resolution, key});
+    qWarning("[Youtube] resolve deferred vid=%s queue=%lld", qPrintable(videoId),
+             static_cast<long long>(m_deferredResolves.size()));
+    return true;
+}
+
+bool YouTubeBackend::pumpDeferredResolve()
+{
+    while (!m_deferredResolves.isEmpty()) {
+        const DeferredResolve next = m_deferredResolves.takeFirst();
+        // A warm resolve for the same key cannot have filled this pair (the key
+        // stays in m_resolveKeys while it is parked), but a cached pair may
+        // have been minted by the warm-403 cure meanwhile. Both make the
+        // parked work redundant: drop it and let the next entry go.
+        const bool blocked = negativeCacheBlocks(next.videoId);
+        if (hasFreshUrlPair(next.key) || blocked) {
+            m_resolveKeys.remove(next.key);
+            // A parked key can also OWN the warm chain. Dropping it without
+            // clearing that ownership would leave the chain permanently
+            // stalled, since only its completion pumps the next entry.
+            if (m_warmChainKey == next.key)
+                m_warmChainKey.clear();
+            if (blocked)
+                emit playbackResolveFailed(next.videoId, QStringLiteral("NEGATIVE_CACHE"));
+            continue;
+        }
+        if (m_itResolver->inFlight()) {
+            m_deferredResolves.prepend(next); // resolver still busy: same order
+            return false;
+        }
+        qWarning("[Youtube] resolve deferred-launch vid=%s", qPrintable(next.videoId));
+        launchUrlResolve(next.videoId, next.resolution, next.key, /*deferOnBusy=*/false);
+        return true;
+    }
+    return false;
 }
 
 // #128 live route: one bounded GET of the HLS master, shaped to the resolution
@@ -1748,10 +1803,14 @@ void YouTubeBackend::finishUrlResolve(const QString &key)
 {
     m_itTried.remove(key);
     m_resolveKeys.remove(key);
-    if (m_warmChainKey == key) {
+    if (m_warmChainKey == key)
         m_warmChainKey.clear();
+    // A parked resolve outranks the speculative warm chain: the viewer is
+    // waiting on it, and the warm queue resumes as soon as it settles.
+    if (pumpDeferredResolve())
+        return;
+    if (m_warmChainKey.isEmpty())
         pumpWarmQueue();
-    }
 }
 
 void YouTubeBackend::pumpWarmQueue()
@@ -1770,7 +1829,7 @@ void YouTubeBackend::pumpWarmQueue()
         m_warmChainKey = key;
         m_resolveKeys.insert(key);
         qWarning("[Youtube] warm take vid=%s", qPrintable(videoId));
-        launchUrlResolve(videoId, resolution, key);
+        launchUrlResolve(videoId, resolution, key, /*deferOnBusy=*/true);
         return;
     }
 }
@@ -1834,11 +1893,15 @@ void YouTubeBackend::resolvePlayback(const QString &videoId, const QString &reso
         emit resolveTelemetry(videoId, QStringLiteral("cache"), 0);
         return; // fresh window already on file
     }
-    if (m_resolveKeys.contains(key)
-        || m_warmQueue.contains(warmToken(videoId, resolution)))
-        return; // a resolve is already in flight, or queued behind the warm chain
+    if (m_resolveKeys.contains(key))
+        return; // in flight, or parked behind the attempt that is in flight
+    // The speculative warm pass may have this very row queued behind a whole
+    // list page. A play is the action the viewer is waiting on: take it out of
+    // the backlog and resolve it now; the warm chain keeps the rest.
+    if (m_warmQueue.removeAll(warmToken(videoId, resolution)) > 0)
+        qWarning("[Youtube] warm promote vid=%s", qPrintable(videoId));
     m_resolveKeys.insert(key);
-    launchUrlResolve(videoId, resolution, key);
+    launchUrlResolve(videoId, resolution, key, /*deferOnBusy=*/true);
 }
 
 void YouTubeBackend::warmResumePlayback(const QString &resolution)
