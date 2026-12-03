@@ -32,11 +32,11 @@ name: CI macOS
 on:
   push:
     # burst/* work branches deliberately absent: lab/local only, CI runs when they merge into dev
-    branches: [dev, 'feature/**']
-    paths-ignore: ['**.md','**.yml'] # docs and CI-only pushes
+    branches: [dev, 'feature/**', main]
+    paths-ignore: ['**.md','**.yml'] # docs and CI-only pushes (macOS is advisory, Lint covers YAML)
   pull_request:
-    # PR CI also on beta so the maintainer sees green before clicking merge (the gate).
-    branches: [beta]
+    # beta historically; main is the trunk and gets the same advisory signal.
+    branches: [beta, main]
   # yml-only changes are filtered out by the push paths-ignore above, so a manual
   # trigger is the only way to exercise this lane without a code push.
   workflow_dispatch:

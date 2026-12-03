@@ -3,13 +3,21 @@ name: CI
 on:
   push:
     # burst/* work branches deliberately absent: lab/local only, CI runs when they merge into dev
-    branches: [dev, 'feature/**', beta]
-    paths-ignore: ['**.md','**.yml'] # docs and CI-only pushes
+    branches: [dev, 'feature/**', beta, main]
+    # Markdown builds nothing. Workflow edits DO build: a gate change that ships
+    # unexercised is how the deploy wrapper reached the Pi with a bug in it.
+    paths-ignore: ['**.md']
   pull_request:
-    # PR CI also on beta so the maintainer sees green before clicking merge (the gate).
-    branches: [beta]
-  # Manual re-run. Dispatched on beta it rebuilds that tip and deploys it; dispatched
-  # on any other branch it is build-only (the deploy-pi job is beta-gated).
+    # PR CI on beta historically; main is the trunk, so it needs the checks too.
+    # A required check that can never report blocks a branch forever.
+    branches: [beta, main]
+  # Merge-queue validation reports the BASE branch (refs/heads/main) with a
+  # synthetic merge SHA that exists on no branch. The deploy job is guarded on
+  # event_name so this cannot deploy that phantom commit.
+  merge_group:
+  # Manual re-run. Dispatched on main it rebuilds that tip and deploys it;
+  # dispatched on any other branch it is build-only (the deploy job is
+  # main-gated by ref and by event_name).
   workflow_dispatch:
 
 jobs:
@@ -134,7 +142,10 @@ jobs:
   deploy-pi:
     name: Deploy to Raspberry Pi
     needs: [build-linux-arm64]
-    if: github.ref == 'refs/heads/beta'
+    # Deploy only a real push (or an explicit dispatch) to the trunk. On
+    # merge_group, github.ref is refs/heads/main with a synthetic SHA — a
+    # ref-only condition would deploy a commit that exists on no branch.
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       actions: read
