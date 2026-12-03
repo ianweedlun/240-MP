@@ -4,7 +4,11 @@
 // AppCore state log and the real InputManager event filter, offscreen.
 #include <QFile>
 #include <QGuiApplication>
+#include <QInputMethodQueryEvent>
 #include <QKeyEvent>
+#include <QQmlComponent>
+#include <QQmlEngine>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QTemporaryDir>
 #include <QTest>
@@ -20,6 +24,27 @@ class TestInputManager : public InputManager {
 public:
     using InputManager::InputManager;
     bool filter(QKeyEvent *event) { return eventFilter(nullptr, event); }
+};
+
+// Records what the window actually receives, without handling it. Used to see
+// the event InputManager re-delivers through postKey().
+class KeySpy : public QObject {
+public:
+    struct Row {
+        QEvent::Type type;
+        int key;
+        bool autoRepeat;
+    };
+    QList<Row> rows;
+
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
+            const auto *k = static_cast<QKeyEvent *>(event);
+            rows.append(Row{event->type(), k->key(), k->isAutoRepeat()});
+        }
+        return false;
+    }
 };
 
 struct Fixture {
@@ -85,6 +110,121 @@ private Q_SLOTS:
         QKeyEvent freshPress(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
         QVERIFY(!fixture.input.filter(&freshPress));
         QCOMPARE(keyLines().size(), 2);
+    }
+
+    // Keypad Enter is a different Qt key from Return (Qt::Key_Enter vs
+    // Qt::Key_Return), and QML's Keys.onReturnPressed fires for Return only.
+    // InputManager re-delivers it as Return so every view sees a select key.
+    void keypadEnterIsRedeliveredAsReturn()
+    {
+        Fixture fixture;
+        QQuickWindow window;
+        fixture.input.setTargetWindow(&window);
+        window.show();
+        KeySpy spy;
+        window.installEventFilter(&spy);
+
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Enter, Qt::NoModifier);
+        QVERIFY(fixture.input.filter(&press));   // consumed, re-delivered
+        QTRY_COMPARE(spy.rows.size(), 1);
+        QCOMPARE(spy.rows[0].type, QEvent::KeyPress);
+        QCOMPARE(spy.rows[0].key, int(Qt::Key_Return));
+        QVERIFY(!spy.rows[0].autoRepeat);
+
+        // Exactly one decision row for one physical press: the raw event is
+        // observed, the re-delivered copy is app-synthetic and skipped.
+        const QStringList lines = keyLines();
+        QCOMPARE(lines.size(), 1);
+        QVERIFY(lines.constLast().endsWith(QLatin1String("key select delivered")));
+    }
+
+    void keypadEnterReleaseFollowsThePress()
+    {
+        Fixture fixture;
+        QQuickWindow window;
+        fixture.input.setTargetWindow(&window);
+        window.show();
+        KeySpy spy;
+        window.installEventFilter(&spy);
+
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Enter, Qt::NoModifier);
+        QVERIFY(fixture.input.filter(&press));
+        QKeyEvent release(QEvent::KeyRelease, Qt::Key_Enter, Qt::NoModifier);
+        QVERIFY(fixture.input.filter(&release));
+
+        QTRY_COMPARE(spy.rows.size(), 2);
+        QCOMPARE(spy.rows[0].type, QEvent::KeyPress);
+        QCOMPARE(spy.rows[0].key, int(Qt::Key_Return));
+        QCOMPARE(spy.rows[1].type, QEvent::KeyRelease);
+        QCOMPARE(spy.rows[1].key, int(Qt::Key_Return));
+    }
+
+    void keypadEnterAutoRepeatKeepsTheRepeatFlag()
+    {
+        Fixture fixture;
+        QQuickWindow window;
+        fixture.input.setTargetWindow(&window);
+        window.show();
+        KeySpy spy;
+        window.installEventFilter(&spy);
+
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Enter, Qt::NoModifier);
+        QVERIFY(fixture.input.filter(&press));
+        QKeyEvent repeat(QEvent::KeyPress, Qt::Key_Enter, Qt::NoModifier, QString(), true);
+        QVERIFY(fixture.input.filter(&repeat));
+
+        QTRY_COMPARE(spy.rows.size(), 2);
+        QCOMPARE(spy.rows[0].key, int(Qt::Key_Return));
+        QVERIFY(!spy.rows[0].autoRepeat);
+        QCOMPARE(spy.rows[1].key, int(Qt::Key_Return));
+        QVERIFY(spy.rows[1].autoRepeat);
+    }
+
+    // A focused text field must still see keypad Enter as itself (newline /
+    // form submit), so the normalization is skipped while ImEnabled is true.
+    void keypadEnterIsLeftAloneWhileTextInputHasFocus()
+    {
+        Fixture fixture;
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(R"qml(
+            import QtQuick
+            Item {
+                width: 320; height: 240
+                TextInput { objectName: "field"; anchors.fill: parent; focus: true }
+            }
+        )qml", QUrl(QStringLiteral("qrc:/enter-focus.qml")));
+        QScopedPointer<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *item = qobject_cast<QQuickItem *>(root.data());
+        QVERIFY(item);
+
+        QQuickWindow window;
+        item->setParentItem(window.contentItem());
+        window.show();
+        window.requestActivate();
+        QTRY_VERIFY(window.isActive());
+        item->forceActiveFocus();
+        auto *field = item->findChild<QQuickItem *>(QStringLiteral("field"));
+        QVERIFY(field);
+        field->forceActiveFocus();
+        QTRY_VERIFY(window.activeFocusItem() == field);
+
+        // Assert the precondition the guard reads before trusting the negative:
+        // textInputHasFocus() is the ImEnabled input-method query.
+        QObject *focusObject = QGuiApplication::focusObject();
+        QVERIFY(focusObject);
+        QInputMethodQueryEvent query(Qt::ImEnabled);
+        QCoreApplication::sendEvent(focusObject, &query);
+        QVERIFY(query.value(Qt::ImEnabled).toBool());
+
+        fixture.input.setTargetWindow(&window);
+        KeySpy spy;
+        window.installEventFilter(&spy);
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Enter, Qt::NoModifier);
+        QVERIFY(!fixture.input.filter(&press));   // falls through untouched
+        QTest::qWait(50);
+        QCOMPARE(spy.rows.size(), 0);
     }
 
     void debugKeyChannelLogsEveryTap()
