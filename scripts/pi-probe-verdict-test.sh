@@ -57,11 +57,17 @@ extract_step 'Verdict and summary' "$WORK/verdict.sh"
 
 # Point the copies at scratch paths (the shipped steps hardcode /tmp) and pin the
 # event to `schedule` — the lane that fails closed on DRIFT, i.e. the Monday canary.
-sed -i -e "s#/tmp/pi_audio_facts.txt#$WORK/facts.txt#g" \
-       -e "s#/tmp/expected_sha.txt#$WORK/expected_sha.txt#g" \
-       -e 's/\${{ github\.event_name }}/schedule/g' \
-       -e 's/\${{ inputs\.force_schedule }}/true/g' \
-       "$WORK/identity.sh" "$WORK/verdict.sh"
+# Rewrite through a temp file, not `sed -i`: BSD sed treats the suffix as the next
+# argument, so `sed -i -e 's/x/y/'` eats the -e and dies on macOS runners.
+for f in "$WORK/identity.sh" "$WORK/verdict.sh"; do
+    sed -e "s#/tmp/pi_audio_facts.txt#$WORK/facts.txt#g" \
+        -e "s#/tmp/expected_sha.txt#$WORK/expected_sha.txt#g" \
+        -e 's/\${{ github\.event_name }}/schedule/g' \
+        -e 's/\${{ inputs\.force_schedule }}/true/g' \
+        "$f" > "$f.new" || { echo "FAIL could not rewrite $f"; exit 1; }
+    mv "$f.new" "$f"
+    bash -n "$f" || { echo "FAIL rewritten $f is not valid bash"; exit 1; }
+done
 
 # ── stub curl: replays the artifact API, serves the fixture ZIPs ──────────────
 mkdir -p "$WORK/stub"
