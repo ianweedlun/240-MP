@@ -668,6 +668,46 @@ if(BUILD_TESTS)
     endif()
     add_test(NAME input-manager-telemetry COMMAND input-manager-telemetry-tests)
 
+    # End-to-end keypad-Enter gate: drives the real YouTube module router, the
+    # Subscriptions list and the Player views offscreen over stub backends, and
+    # feeds a real Qt::Key_Enter through the real InputManager event filter
+    # while the list warm chain is still in flight. Pre-fix InputManager leaves
+    # the router's Loader on Subscriptions.qml and writes no `yt-play` row
+    # (RED); with the Enter->Return normalization the Player loads exactly once
+    # (GREEN). APP_TELEMETRY plus a per-test 240MP_STATE_LOG keeps the real
+    # note_state log readable without colliding with other tests.
+    add_executable(youtube-enter-select-smoke
+        src/input/InputManager.cpp
+        src/AppCore.cpp
+        src/audio/VolumeManager.cpp
+        src/audio/NoopVolumeMixer.cpp
+        src/audio/PipeWireVolumeMixer.cpp
+        src/audio/ALSAVolumeMixer.cpp
+        src/audio/MixerProcessRunner.cpp
+        src/audio/VolumeMixerFactory.cpp
+        src/util/DisplayHandoff.cpp
+        src/util/MpvBasicOptions.cpp
+        src/util/ConfigFile.cpp
+        src/tests/youtube-enter-select-smoke-test.cpp)
+    set_target_properties(youtube-enter-select-smoke PROPERTIES AUTOMOC ON)
+    target_compile_definitions(youtube-enter-select-smoke PRIVATE
+        APP_TELEMETRY MP240_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(youtube-enter-select-smoke PRIVATE src)
+    target_link_libraries(youtube-enter-select-smoke PRIVATE
+        Qt6::Core Qt6::Gui Qt6::Quick Qt6::Qml Qt6::Network Qt6::Test SDL2::SDL2
+        $<$<NOT:$<BOOL:${APPLE}>>:${Libdrm_LIBRARIES}>)
+    if(NOT APPLE)
+        target_include_directories(youtube-enter-select-smoke PRIVATE ${Libdrm_INCLUDE_DIRS})
+    endif()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(youtube-enter-select-smoke PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME youtube-enter-select-smoke COMMAND youtube-enter-select-smoke)
+    # RUN_SERIAL: the real InputManager opens the shared /tmp/240mp_key.in
+    # debug channel, so this must never overlap another InputManager test.
+    set_tests_properties(youtube-enter-select-smoke PROPERTIES
+        RUN_SERIAL TRUE TIMEOUT 120)
+
     # IdleTracker blocking flags (IDLE-02): gameActive must freeze the idle
     # count exactly like mpvActive/scriptActive, and the game-end reset pairing
     # must give the keyless return a full fresh threshold. Accelerated 2 s
