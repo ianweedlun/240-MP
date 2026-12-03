@@ -272,6 +272,9 @@ jobs:
             exit 1
           fi
 
+          # sudo strips the environment, so the intended sha is handed over
+          # as a file for the installer to record (it writes the record).
+          sshpi "$USER@$HOST" "echo $REV_SHA > /tmp/240mp-deploy-sha" 2>/dev/null || true
           echo "Root-side dance via /usr/local/bin/240mp-ci-deploy (restart-safe: stop/start, no reboot) ..."
           rc=0
           sshpi "$USER@$HOST" "sudo /usr/local/bin/240mp-ci-deploy $PI_PATH" || rc=$?

@@ -138,7 +138,11 @@ if [ "$HEALTHY" = "0" ]; then
 fi
 
 # ── 7. Record what is installed ──────────────────────────────────────────────
-REV="${REV_SHA:-$OLD_REV}"
+# The runner drops the intended sha here: sudo strips the environment, and a
+# record that names the previous build while a new one is installed is worse
+# than no record at all.
+REV="${REV_SHA:-$(cat /tmp/240mp-deploy-sha 2>/dev/null || echo "$OLD_REV")}"
+rm -f /tmp/240mp-deploy-sha 2>/dev/null || true
 printf '%s\n' "$REV" > "$RECORD_DIR/.240mp-last-deployed-rev" 2>/dev/null || true
 printf '%s\n' "$NEW_MD5" > "$RECORD_DIR/.240mp-deployed-md5" 2>/dev/null || true
 printf '%s %s\n' "${OLD_REV:-none}" "${OLD_MD5:-none}" > "$RECORD_DIR/.240mp-deployed-prev" 2>/dev/null || true
