@@ -9,9 +9,14 @@ name: Lint
 # other workflow builds (chore/**, fix/**, probe/**).
 on:
   push:
-    paths: ['.github/**']
+    # Keep the push lane narrow: workflow and installer changes are the ones
+    # that need syntax + gate coverage. Everything else is covered at PR time.
+    paths: ['.github/**', 'scripts/**']
   pull_request:
-    paths: ['.github/**']
+    # Deliberately no path filter. `actionlint` is a required check on main, and
+    # a required check that only reports on some PRs blocks the rest forever.
+    # It also means the deploy-wrapper gate runs on every PR, which is the point:
+    # a change to scripts/240mp-ci-deploy.sh used to run no gate at all.
   workflow_dispatch:
 
 permissions:
