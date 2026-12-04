@@ -177,10 +177,17 @@ QString coalescedForwardIssue(const Timeline &tl) {
         return QStringLiteral("expected the tap seek plus at least one coalesced flush");
     if (tl.seekTimes.size() > 20)
         return QStringLiteral("seek machine-gun: holds are not being coalesced");
+    double total = 0.0;
     for (double v : tl.seekTargets) {
         if (!(v > 0.0))
             return QStringLiteral("a non-positive (non-forward) seek appeared");
+        total += v;
     }
+    // Rate cap (2026-12-03): a hold advances one tap step per ~400 ms window.
+    // These trials hold for 4 s, so the distance must stay near 100 s; the
+    // summed-tick shape ran 400 s into the same hold and is the known-bad arm.
+    if (total > 200.0)
+        return QStringLiteral("hold ran %1 s in 4 s — the step rate is not capped").arg(total);
     return QString();
 }
 
@@ -490,8 +497,8 @@ private Q_SLOTS:
             QVERIFY2(v < 0.0, "LEFT hold produced a non-negative seek");
             total += v;
         }
-        QVERIFY2(total <= -90.0 && total >= -140.0,
-                 qPrintable(QStringLiteral("LEFT hold total %1 s outside the coalesced band").arg(total)));
+        QVERIFY2(total <= -25.0 && total >= -60.0,
+                 qPrintable(QStringLiteral("LEFT hold total %1 s outside the capped band").arg(total)));
     }
 
     // Canary: stop() mid-hold strands no timer — no seek command may appear

@@ -13,6 +13,7 @@ private slots:
     void leftTapSeeksOneStep();
     void leftHoldCoalescesIntoFlushes();
     void leftReleaseFlushesRemainder();
+    void oppositeTapCancelsPendingFlush();
     void verticalTapsOpenMenuHoldsDrop();
     void otherKeysPassThroughOnTapOnly();
     void resetClearsAllState();
@@ -38,9 +39,12 @@ void SeekHoldPolicyTest::rightHoldCoalescesIntoFlushes()
         QCOMPARE(p.press("RIGHT", true).kind, Cmd::None);
         QVERIFY(p.flushTimerWanted());
     }
+    // Four synthesized ticks inside one window still move ONE tap step: a hold
+    // repeats the step, it never sums the ticks (that was the 40 s-per-flush
+    // runaway that ran a 15 s position to 6:05 in three seconds on the Pi).
     const Cmd f = p.flush();
     QCOMPARE(f.kind, Cmd::Seek);
-    QCOMPARE(f.value, 40.0);
+    QCOMPARE(f.value, 10.0);
     QVERIFY(!p.flushTimerWanted());
     QCOMPARE(p.flush().kind, Cmd::None);
 }
@@ -54,7 +58,7 @@ void SeekHoldPolicyTest::rightReleaseFlushesRemainder()
     QVERIFY(p.flushTimerWanted());
     const Cmd up = p.release("RIGHT");
     QCOMPARE(up.kind, Cmd::Seek);
-    QCOMPARE(up.value, 20.0);
+    QCOMPARE(up.value, 10.0);
     QVERIFY(!p.flushTimerWanted());
 }
 
@@ -87,7 +91,7 @@ void SeekHoldPolicyTest::leftHoldCoalescesIntoFlushes()
     }
     const Cmd f = p.flush();
     QCOMPARE(f.kind, Cmd::Seek);
-    QCOMPARE(f.value, -40.0);
+    QCOMPARE(f.value, -10.0);
     QVERIFY(!p.flushTimerWanted());
     QCOMPARE(p.flush().kind, Cmd::None);
 }
@@ -101,8 +105,24 @@ void SeekHoldPolicyTest::leftReleaseFlushesRemainder()
     QVERIFY(p.flushTimerWanted());
     const Cmd up = p.release("LEFT");
     QCOMPARE(up.kind, Cmd::Seek);
-    QCOMPARE(up.value, -20.0);
+    QCOMPARE(up.value, -10.0);
     QVERIFY(!p.flushTimerWanted());
+}
+
+void SeekHoldPolicyTest::oppositeTapCancelsPendingFlush()
+{
+    // A rewind tap must land as a rewind: it voids the forward step a hold had
+    // queued, instead of being overridden 150 ms later by that flush.
+    SeekHoldPolicy p;
+    p.press("RIGHT", false);
+    for (int i = 0; i < 3; ++i)
+        QCOMPARE(p.press("RIGHT", true).kind, Cmd::None);
+    QVERIFY(p.flushTimerWanted());
+    const Cmd tap = p.press("LEFT", false);
+    QCOMPARE(tap.kind, Cmd::Seek);
+    QCOMPARE(tap.value, -10.0);
+    QVERIFY(!p.flushTimerWanted());
+    QCOMPARE(p.flush().kind, Cmd::None);
 }
 
 void SeekHoldPolicyTest::verticalTapsOpenMenuHoldsDrop()
@@ -153,9 +173,11 @@ void SeekHoldPolicyTest::resetClearsAllState()
 
 void SeekHoldPolicyTest::heldBurstStaysWithinSeekBudget()
 {
-    // The measured failure: 10 presses/s while held, one seek each. A 3-second
-    // hold (30 synthesized repeats) at one flush per 400 ms must produce at
-    // most 8 seeks (vs 30 unshaped), totaling 300 s in the held direction.
+    // The measured failure: 10 presses/s while held, one seek each. Coalescing
+    // fixes the count; the 2026-12-03 cap fixes the distance. A 3-second hold
+    // (30 synthesized repeats, one flush per 400 ms window) must produce at
+    // most 8 seeks totaling at most 8 tap steps (80 s) — the pre-cap code and
+    // the pre-coalesce code both ran 300 s into a 3 s hold.
     // Both directions are symmetric — the owner removed the speed ramp, so
     // RIGHT coalesces exactly like LEFT.
     auto run = [](const QString &key, double sign) {
@@ -172,7 +194,7 @@ void SeekHoldPolicyTest::heldBurstStaysWithinSeekBudget()
         count(p.release(key));
         QVERIFY2(seeks <= 8,
                  qPrintable(QStringLiteral("%1 seeks=%2").arg(key).arg(seeks)));
-        QVERIFY2(qFuzzyCompare(total, 300.0 * sign),
+        QVERIFY2(qFuzzyCompare(total, 80.0 * sign),
                  qPrintable(QStringLiteral("%1 total=%2").arg(key).arg(total)));
     };
     run("RIGHT", +1.0);
