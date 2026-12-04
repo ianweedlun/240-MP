@@ -10,6 +10,7 @@
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -110,6 +111,45 @@ private Q_SLOTS:
         QKeyEvent freshPress(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
         QVERIFY(!fixture.input.filter(&freshPress));
         QCOMPARE(keyLines().size(), 2);
+    }
+
+    // A held seek is controller-side state. MpvController starts its own repeat
+    // timer on keydown and only sendKeyUp ends it, while the raw key channel
+    // hands direction keys to QML — and every player view except YouTube's
+    // lacks Keys.onReleased. A press-release of RIGHT in Plex therefore left the
+    // hold running on the Pi: 58 seeks, position 17 s to past 171 s, stopped
+    // only by Backspace. The release must end the hold at this chokepoint.
+    void rawDirectionReleaseEndsTheMpvHold()
+    {
+        Fixture fixture;
+        QQuickWindow window;
+        fixture.input.setTargetWindow(&window);
+        window.show();
+        window.requestActivate();
+        QTRY_VERIFY(window.isActive());
+
+        QSignalSpy spy(&fixture.input, SIGNAL(mpvKeyReleased(QString)));
+
+        QKeyEvent press(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier);
+        QVERIFY(!fixture.input.filter(&press));
+        QKeyEvent release(QEvent::KeyRelease, Qt::Key_Right, Qt::NoModifier);
+        QVERIFY(!fixture.input.filter(&release));
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("RIGHT"));
+
+        // Left is symmetric; a non-directional release must not fabricate one.
+        QKeyEvent leftPress(QEvent::KeyPress, Qt::Key_Left, Qt::NoModifier);
+        QVERIFY(!fixture.input.filter(&leftPress));
+        QKeyEvent leftRelease(QEvent::KeyRelease, Qt::Key_Left, Qt::NoModifier);
+        QVERIFY(!fixture.input.filter(&leftRelease));
+        QCOMPARE(spy.count(), 2);
+        QCOMPARE(spy.at(1).at(0).toString(), QStringLiteral("LEFT"));
+
+        QKeyEvent downPress(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+        QVERIFY(!fixture.input.filter(&downPress));
+        QKeyEvent downRelease(QEvent::KeyRelease, Qt::Key_Down, Qt::NoModifier);
+        QVERIFY(!fixture.input.filter(&downRelease));
+        QCOMPARE(spy.count(), 2);
     }
 
     // Keypad Enter is a different Qt key from Return (Qt::Key_Enter vs

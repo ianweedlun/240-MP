@@ -734,15 +734,17 @@ void InputManager::releaseAction(Action a) {
         m_repeatTimer.stop();
     }
     // mpv's "keypress" command is one-shot, but the app's held-key shaping
-    // (coalesced seeks) ends on key-up — forward the release on the direct-IPC
-    // path too. QML gets its release as a posted key event.
-    if (windowActive()) {
+    // (coalesced seeks) is controller-side and ends on sendKeyUp, never on a
+    // timeout — so every path that can start a hold must be able to end it.
+    // QML still gets its release as a posted key event; the direct emit runs
+    // unconditionally because only the YouTube player implements
+    // Keys.onReleased, and a gamepad hold in any other player otherwise never
+    // stops. sendKeyUp is idempotent for a key that is not held.
+    if (windowActive())
         postKey(qtKeyForAction(a), QEvent::KeyRelease, false);
-    } else {
-        const QString mpvKey = mpvKeyForAction(a);
-        if (!mpvKey.isEmpty())
-            emit mpvKeyReleased(mpvKey);
-    }
+    const QString mpvKey = mpvKeyForAction(a);
+    if (!mpvKey.isEmpty())
+        emit mpvKeyReleased(mpvKey);
 }
 
 // While the Qt window is active, actions become posted key events into QML.
@@ -1173,6 +1175,21 @@ bool InputManager::eventFilter(QObject *obj, QEvent *event) {
         }
     }
 #endif
+
+    // A held seek is controller-side state: MpvController starts its own repeat
+    // timer on keydown and only sendKeyUp ends it. This raw channel leaves
+    // direction keys to QML, and every player view except YouTube's lacks
+    // Keys.onReleased — so a single press-release of RIGHT in Plex, Jellyfin,
+    // Emby, Local Files, Virtual Channels or ambient mode left the hold running.
+    // Measured on the Pi: 58 seeks and the position from 17 s past 171 s of an
+    // 11:28 episode, stopped only when Backspace killed mpv. End the hold here
+    // for the raw path too; sendKeyUp is idempotent for a key that is not held,
+    // so a view that does forward its own release is unaffected.
+    if (!synthetic && type == QEvent::KeyRelease
+        && (ke->key() == Qt::Key_Left || ke->key() == Qt::Key_Right)) {
+        emit mpvKeyReleased(ke->key() == Qt::Key_Left ? QStringLiteral("LEFT")
+                                                     : QStringLiteral("RIGHT"));
+    }
 
     // Keypad Enter arrives as Qt::Key_Enter, a distinct key from Qt::Key_Return,
     // but QML's convenience handler `Keys.onReturnPressed` fires for Return only.
