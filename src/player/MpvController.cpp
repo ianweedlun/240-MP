@@ -32,6 +32,13 @@ static std::atomic_int g_mpvInstanceSeq{0};
 // tuned for (one accumulated seek per 4 ticks @ 100 ms = 400 ms).
 static constexpr int kHoldRepeatDelayMs    = 400;
 static constexpr int kHoldRepeatIntervalMs = 100;
+// Auto Fit: the per-file content-aspect read races a cold network stream (Plex
+// transcode answers "property unavailable" until a frame decodes). Poll it until
+// it answers, then stop: 10 s of headroom at 150 ms, far past the 2-3 s a cold
+// transcode start measures on the Pi, and two orders of magnitude cheaper than
+// one frame of decode.
+static constexpr int kFitAspectRetries     = 66;
+static constexpr int kFitAspectRetryMs     = 150;
 static constexpr int kHoldEndGraceMs       = 250;   // #133: max gap between a release and the next press
 
 // MPV-IPC-READLINE-UNBOUNDED: mpv event lines are small. 64 KiB is ample
@@ -119,6 +126,18 @@ MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
         sendCommand({"observe_property", 3, "playlist-pos"});
         sendCommand({"observe_property", 4, "pause"});
         sendCommand({"observe_property", 5, "volume"});
+        // Auto Fit: the content aspect MUST be observed, not just read once.
+        // The one-shot get_property below (request_id 9003, fired at
+        // video-reconfig) can answer "property unavailable" when a network
+        // stream has not decoded its first frame yet — every cold Plex
+        // transcode start does exactly that. Without this observer the
+        // property-change handler for video-params/aspect (onIpcReadyRead) was
+        // never triggered by anything, so a failed read left the whole file
+        // unfitted: mpv's un-zoomed geometry (720x404 centred as 720x360 with
+        // bars, DAR 2.0) instead of the fitted crop, until the user backed out
+        // and played the title again, which started a warm session. Observed
+        // on the Pi 2026-12-03 on S1E3 of a show, 12 times in one evening.
+        sendCommand({"observe_property", 6, "video-params/aspect"});
         // mpv is pinned at 100 on purpose (#34): the system mixer is the single
         // loudness authority, so writing mpv's own volume as well would attenuate
         // twice (50% app x 50% mpv = 25% out). The bar is drawn from the app's
@@ -170,6 +189,15 @@ MpvController::MpvController(const QString &appRoot, const QString &dataRoot,
     m_seekFlushTimer->setSingleShot(true);
     m_seekFlushTimer->setInterval(SeekHoldPolicy::kCoalesceFlushMs);
     connect(m_seekFlushTimer, &QTimer::timeout, this, &MpvController::onSeekFlush);
+    // Auto Fit fast path: if the per-file aspect read answers "property
+    // unavailable" (a cold transcode has decoded nothing yet) re-ask on this
+    // timer; observe_property 6 covers anything slower than the retry budget.
+    m_fitAspectRetryTimer = new QTimer(this);
+    m_fitAspectRetryTimer->setSingleShot(true);
+    m_fitAspectRetryTimer->setInterval(kFitAspectRetryMs);
+    connect(m_fitAspectRetryTimer, &QTimer::timeout, this, [this]() {
+        sendCommand({"get_property", "video-params/aspect"}, 9003);
+    });
     // Held-key repeat synthesis (#124): one single-shot timer per shaped
     // direction, restarted at the tick interval after every fire. Created
     // stopped; sendKey arms them on the first keydown of a hold.
@@ -971,9 +999,19 @@ void MpvController::onIpcReadyRead() {
                 // per-file content aspect, sent at each playback-restart (see there)
                 const QString err = obj["error"].toString();
                 if (!err.isEmpty() && err != QLatin1String("success")) {
-                    qWarning("[MpvController] auto-fit: content aspect read failed for this file: %s — fit stays off for it",
-                             qPrintable(err));
+                    // A cold network stream answers "property unavailable" here
+                    // because no frame has decoded yet. Retry a few times before
+                    // giving up; observe_property 6 is the backstop for anything
+                    // slower than the retry budget, so this is only the fast path.
+                    if (m_fitAspectRetriesLeft > 0) {
+                        --m_fitAspectRetriesLeft;
+                        if (m_fitAspectRetryTimer) m_fitAspectRetryTimer->start();
+                    } else {
+                        qWarning("[MpvController] auto-fit: content aspect read failed for this file: %s — waiting for the observer",
+                                 qPrintable(err));
+                    }
                 } else {
+                    m_fitAspectRetriesLeft = 0;
                     const double v = obj["data"].toDouble();
                     if (v > 0.0) {
                         if (m_windowAspect > 0.0)
@@ -1013,8 +1051,10 @@ void MpvController::onIpcReadyRead() {
                 // property registrations, video-reconfig, playback-restart).
                 // Params are ready here and no frame has decoded yet, so the
                 // aspect read + static fit land before frame one, per file.
-                if (autoFitEnabled())
+                if (autoFitEnabled()) {
+                    m_fitAspectRetriesLeft = kFitAspectRetries;
                     sendCommand({"get_property", "video-params/aspect"}, 9003);
+                }
             } else if (event == "playback-restart" && m_pendingStartClear) {
                 // --start is a global option that mpv re-applies on *every* file load,
                 // and --loop-playlist reloads its entries on wrap. Left set, a resumed
