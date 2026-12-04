@@ -186,6 +186,10 @@ private:
     double m_windowW = 0.0;
     double m_windowH = 0.0;
     double m_pendingContentAspect = 0.0;
+    // Retry budget for the one-shot content-aspect read (cold network streams
+    // answer "property unavailable" until the first frame decodes).
+    QTimer *m_fitAspectRetryTimer = nullptr;
+    int     m_fitAspectRetriesLeft = 0;
     // True when the active decode path can't crop (Pi 3 overlay path with smooth
     // playback ON): --panscan blanks the video there. Gates auto-crop and tells
     // the OSC scripts to hide their FILL button.
