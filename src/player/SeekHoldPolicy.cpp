@@ -5,19 +5,23 @@ SeekHoldPolicy::Command SeekHoldPolicy::press(const QString &key, bool autoRepea
     Command cmd;
     if (key == QLatin1String("RIGHT")) {
         if (!autoRepeat) {
-            m_rightAccum = 0.0;
+            // A fresh tap seeks now and voids any step the other direction still
+            // owed, so a rewind tap can never be overridden by a queued flush.
+            m_rightPending = false;
+            m_leftPending  = false;
             cmd.kind = Command::Seek;
             cmd.value = kTapStepSec;
         } else {
-            m_rightAccum += kTapStepSec;   // flushed by the owner's timer
+            m_rightPending = true;   // one step per flush window, never a sum
         }
     } else if (key == QLatin1String("LEFT")) {
         if (!autoRepeat) {
-            m_leftAccum = 0.0;
+            m_leftPending  = false;
+            m_rightPending = false;
             cmd.kind = Command::Seek;
             cmd.value = -kTapStepSec;
         } else {
-            m_leftAccum -= kTapStepSec;   // flushed by the owner's timer
+            m_leftPending = true;
         }
     } else if (!autoRepeat) {
         cmd.kind = Command::Key;
@@ -37,20 +41,20 @@ SeekHoldPolicy::Command SeekHoldPolicy::release(const QString &key)
 SeekHoldPolicy::Command SeekHoldPolicy::flush()
 {
     Command cmd;
-    if (m_rightAccum != 0.0) {
+    if (m_rightPending) {
+        m_rightPending = false;
         cmd.kind = Command::Seek;
-        cmd.value = m_rightAccum;
-        m_rightAccum = 0.0;
-    } else if (m_leftAccum != 0.0) {
+        cmd.value = kTapStepSec;
+    } else if (m_leftPending) {
+        m_leftPending = false;
         cmd.kind = Command::Seek;
-        cmd.value = m_leftAccum;
-        m_leftAccum = 0.0;
+        cmd.value = -kTapStepSec;
     }
     return cmd;
 }
 
 void SeekHoldPolicy::reset()
 {
-    m_leftAccum  = 0.0;
-    m_rightAccum = 0.0;
+    m_leftPending  = false;
+    m_rightPending = false;
 }
